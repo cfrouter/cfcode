@@ -1,0 +1,17 @@
+{
+  "id": "/",
+  "name": "cfcode — Coding Agent CFrouter",
+  "short_name": "cfcode",
+  "description": "Coding agent untuk CFrouter — berjalan sepenuhnya di perangkat Anda.",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#f7f4ec",
+  "theme_color": "#f7f4ec",
+  "orientation": "any",
+  "icons": [
+    { "src": "/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any" },
+    { "src": "/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any" },
+    { "src": "/icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any" }
+  ]
+}
