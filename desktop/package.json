@@ -1,0 +1,29 @@
+{
+  "name": "cfcode",
+  "productName": "cfcode",
+  "version": "0.2.0",
+  "description": "cfcode \u2014 Coding agent untuk CFrouter (aplikasi desktop)",
+  "main": "main.js",
+  "author": "CFrouter",
+  "homepage": "https://cfrouter.com",
+  "desktopName": "cfcode.desktop",
+  "license": "MIT",
+  "private": true,
+  "scripts": {
+    "start": "electron .",
+    "dist": "electron-builder"
+  },
+  "dependencies": {
+    "electron-updater": "^6.6.2"
+  },
+  "devDependencies": {
+    "electron": "45.8.2",
+    "electron-builder": "26.18.0"
+  },
+  "overrides": {
+    "semver": "7.8.6",
+    "app-builder-lib": { "tar": "8.2.1", "minimatch": "11.0.23" },
+    "node-gyp": { "tar": "8.2.1" },
+    "@electron/universal": { "minimatch": "11.0.23" }
+  }
+}

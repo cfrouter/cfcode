@@ -1,0 +1,255 @@
+name: release
+
+# Manual saja: membuat Release lewat API/GitHub (yang otomatis membuat tag)
+# tidak boleh memicu build+publish kedua yang balapan dengan unggahan manual.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  WINEDEBUG: "-all"
+
+jobs:
+  version:
+    runs-on: ubuntu-latest
+    outputs:
+      ver: ${{ steps.ver.outputs.ver }}
+      tag: ${{ steps.ver.outputs.tag }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - id: ver
+        name: Validate release ref and version
+        run: |
+          set -euo pipefail
+          test "${GITHUB_REF}" = "refs/heads/main" || {
+            echo "release hanya boleh dari branch main: ${GITHUB_REF}" >&2
+            exit 1
+          }
+
+          set -euo pipefail
+          VER="$(tr -d '\n' < VERSION)"
+          # tag mengikuti VERSION persis: 0.1.0 → v0.1.0
+          TAG="v$VER"
+          echo "ver=$VER" >> "$GITHUB_OUTPUT"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "versi rilis: $VER (tag $TAG)"
+
+  cli:
+    needs: version
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version: "1.23"
+      - name: Vet & format
+        run: |
+          go vet ./...
+          test -z "$(gofmt -l .)" || (gofmt -l . && exit 1)
+      - name: Test
+        run: go test -race -count=1 ./...
+      - name: Build CLI binaries
+        env:
+          VER: ${{ needs.version.outputs.ver }}
+        run: ./scripts/build-cli.sh
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: cli
+          path: dist/cfcode-*
+          if-no-files-found: error
+
+  desktop:
+    needs: [version, cli]
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: linux,   bin: linux-amd64 }
+          - { target: win,     bin: windows-amd64.exe }
+          - { target: mac,     bin: darwin-arm64 }
+          - { target: mac-x64, bin: darwin-amd64 }
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "22"
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL || true
+          df -h /
+
+      - name: Install packaging tools
+        run: |
+          sudo dpkg --add-architecture i386
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq nsis wine64 wine32 xvfb
+          # Path binary wine64 beda antar versi Ubuntu: /usr/lib/wine/wine64 (<=24.04)
+          # atau /usr/lib/x86_64-linux-gnu/wine/wine (>=26.04, wrapper /usr/bin/wine64-stable).
+          # Cari yang ada supaya wrapper tidak menunjuk path mati (exit 127).
+          WINE64_BIN=""
+          for p in /usr/lib/wine/wine64 /usr/lib/x86_64-linux-gnu/wine/wine; do
+            [ -x "$p" ] && { WINE64_BIN="$p"; break; }
+          done
+          if [ -z "$WINE64_BIN" ]; then WINE64_BIN="$(command -v wine64-stable || true)"; fi
+          echo "wine64 binary: $WINE64_BIN"
+          test -n "$WINE64_BIN"
+          printf '#!/bin/sh\nexec %s "$@"\n' "$WINE64_BIN" | sudo tee /usr/local/bin/wine >/dev/null
+          sudo chmod +x /usr/local/bin/wine
+          rm -rf "$HOME/.wine"
+          export WINEDLLOVERRIDES="mscoree,mshtml="
+          xvfb-run -a wineboot --init || true
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: cli
+          path: dist
+
+      - name: Install desktop deps (npm ci, retry)
+        run: |
+          set -euo pipefail
+          cd desktop
+          npm --version; node --version
+          NPMRC=/tmp/npmrc-ci
+          printf 'cache=/tmp/npm-cache\nfund=false\naudit=false\nprogress=false\nupdate-notifier=false\n' > "$NPMRC"
+          for i in 1 2 3; do
+            if npm ci --userconfig "$NPMRC"; then exit 0; fi
+            echo "npm ci gagal (percobaan $i), bersihkan lalu ulangi…"
+            rm -rf node_modules /tmp/npm-cache
+            sleep 5
+          done
+          exit 1
+
+      - name: Build desktop app (${{ matrix.target }})
+        env:
+          VER: ${{ needs.version.outputs.ver }}
+        run: |
+          set -euo pipefail
+          chmod +x dist/* || true
+          cd desktop
+          npm pkg set version="$VER"
+          export WINEDLLOVERRIDES="mscoree,mshtml="
+          if [ "${{ matrix.target }}" = "win" ]; then
+            xvfb-run -a ./build_cfgs.sh win
+          else
+            ./build_cfgs.sh ${{ matrix.target }}
+          fi
+          rm -rf ../dist/electron/*-unpacked ../dist/electron/mac ../dist/electron/mac-arm64
+          rm -f ../dist/electron/*.blockmap
+          ls -lh ../dist/electron
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: desktop-${{ matrix.target }}
+          path: |
+            dist/electron/cfcode-*.zip
+            dist/electron/cfcode-*.exe
+            dist/electron/cfcode-*.deb
+            dist/electron/cfcode-*.AppImage
+            dist/electron/latest.yml
+            dist/electron/latest-linux.yml
+            dist/electron/latest-mac.yml
+          if-no-files-found: error
+
+  publish:
+    needs: [version, cli, desktop]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: cli
+          path: out
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: desktop-*
+          path: parts
+      - name: Kumpulkan artefak + latest*.yml (auto-update)
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          for d in parts/desktop-*; do
+            cp -f "$d"/cfcode-* out/ 2>/dev/null || true
+          done
+          cp -f parts/desktop-linux/latest-linux.yml out/latest-linux.yml
+          cp -f parts/desktop-win/latest.yml out/latest.yml
+          python3 - <<'PY'
+          import glob, pathlib, re
+
+          ymls = sorted(glob.glob('parts/desktop-mac*/latest-mac.yml'))
+          if not ymls:
+              raise SystemExit('latest-mac.yml tidak ditemukan')
+
+          def parse(p):
+              txt = pathlib.Path(p).read_text()
+              files = []
+              m = re.search(r'^files:\n((?:  - .*\n(?:    .*\n)*)*)', txt, re.M)
+              if m:
+                  cur = None
+                  for line in m.group(1).splitlines():
+                      if line.startswith('  - '):
+                          if cur:
+                              files.append(cur)
+                          cur = {'url': line.split('url:', 1)[-1].strip()}
+                      else:
+                          k, _, v = line.strip().partition(': ')
+                          if cur is not None:
+                              cur[k] = v
+                  if cur:
+                      files.append(cur)
+              return txt, files
+
+          parsed = [parse(p) for p in ymls]
+          base_txt = parsed[0][0]
+          all_files, seen = [], set()
+          for _, fs in parsed:
+              for f in fs:
+                  if f.get('url') not in seen:
+                      seen.add(f.get('url'))
+                      all_files.append(f)
+          block = 'files:\n' + ''.join(
+              "  - url: %s\n    sha512: %s\n    size: %s\n" % (f['url'], f.get('sha512', ''), f.get('size', '0'))
+              for f in all_files)
+          out = re.sub(r'^files:\n(?:  - .*\n(?:    .*\n)*)*', block, base_txt, count=1, flags=re.M)
+          pathlib.Path('out/latest-mac.yml').write_text(out)
+          print('latest-mac.yml gabungan:', [f['url'] for f in all_files])
+          PY
+          cd out
+          rm -f SHA256SUMS SHA256SUMS.sig
+          sha256sum * > SHA256SUMS
+          ls -lh
+      - name: Sign SHA256SUMS (Ed25519, opsional)
+        env:
+          RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
+        run: |
+          set -euo pipefail
+          trap 'rm -f /tmp/release-signing-key.pem' EXIT
+          if [ -z "${RELEASE_SIGNING_KEY:-}" ]; then
+            echo "RELEASE_SIGNING_KEY belum diset — SHA256SUMS.sig dilewati"
+            exit 0
+          fi
+          printf '%s\n' "$RELEASE_SIGNING_KEY" > /tmp/release-signing-key.pem
+          chmod 600 /tmp/release-signing-key.pem
+          openssl pkeyutl -sign -rawin -inkey /tmp/release-signing-key.pem -in out/SHA256SUMS -out out/SHA256SUMS.sig
+          ls -l out/SHA256SUMS.sig
+      - name: Publish release
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
+        with:
+          tag_name: ${{ needs.version.outputs.tag }}
+          name: cfcode ${{ needs.version.outputs.tag }}
+          files: out/*
+          overwrite_files: true
+          generate_release_notes: true

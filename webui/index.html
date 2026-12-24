@@ -1,0 +1,311 @@
+<!doctype html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>cfcode — Coding Agent CFrouter</title>
+<meta name="color-scheme" content="light dark">
+<meta name="theme-color" content="#0a0a0a" media="(prefers-color-scheme: dark)">
+<meta name="theme-color" content="#f7f4ec" media="(prefers-color-scheme: light)">
+<meta name="description" content="cfcode — Coding agent untuk CFrouter yang berjalan sepenuhnya di perangkat Anda.">
+<link rel="manifest" href="/manifest.json">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png">
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<div class="app" id="app">
+
+  <aside class="sidebar" id="sidebar">
+    <div class="sb-top">
+      <button class="brand" id="brandBtn" title="Sesi baru" aria-label="Sesi baru">
+        <span class="brand-mark"><img src="/icon.svg" alt="" width="24" height="24"></span>
+        <span class="brand-name">cfcode</span>
+      </button>
+      <button class="icon-btn sb-toggle collapse-sidebar" id="collapseSidebar" aria-label="Ciutkan sidebar" aria-expanded="true" title="Ciutkan sidebar">
+        <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="M9 4v16"/></svg>
+      </button>
+    </div>
+
+    <div class="new-row">
+      <button class="new-session" id="newChat" title="Sesi baru (Ctrl+K)">
+        <span class="ns-label">Sesi baru</span>
+      </button>
+    </div>
+
+    <div class="sb-scroll">
+      <nav class="panel-list" aria-label="Panel utama">
+        <button class="panel-row" id="pluginBtn" title="Plugin">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M9 4v4H5v4h4v4h4v-4h4V8h-4V4z"/></svg>
+          <span class="pr-label">Plugin</span>
+        </button>
+        <button class="panel-row" id="autoBtn" title="Tugas otomatis">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="8"/><path d="M12 7v5l3 2"/></svg>
+          <span class="pr-label">Tugas otomatis</span>
+        </button>
+        <button class="panel-row" id="connectorBtn" title="Connectors">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M9 15l6-6"/><path d="M7 17l-2 2a3 3 0 01-4-4l2-2"/><path d="M17 7l2-2a3 3 0 014 4l-2 2"/><path d="M14 4l6 6"/><path d="M10 20l-6-6"/></svg>
+          <span class="pr-label">Connectors</span>
+        </button>
+        <div class="more-wrap">
+          <button class="panel-row" id="moreBtn" title="Lainnya">
+            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><circle cx="12" cy="12" r="8"/><path d="M8 12h.01M12 12h.01M16 12h.01" stroke-width="2"/></svg>
+            <span class="pr-label">Lainnya</span>
+          </button>
+          <div class="more-pop hidden" id="morePop">
+            <button class="pop-item" id="moreBrowse">Jelajahi plugin lain</button>
+            <button class="pop-item" id="moreCreate">Buat plugin Anda</button>
+          </div>
+        </div>
+      </nav>
+
+      <div class="ws-region" id="wsRegion">
+        <div class="section-header">
+          <span class="section-label">Workspace</span>
+          <span class="spacer"></span>
+          <button class="icon-btn search-toggle" id="searchToggle" aria-label="Cari sesi" title="Cari sesi">
+            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>
+          </button>
+          <input class="ws-search hidden" id="sessionSearch" type="search" placeholder="Cari nama sesi" autocomplete="off" aria-label="Cari sesi">
+        </div>
+        <button class="project-row" id="projectRow" title="Workspace" aria-expanded="true">
+          <svg class="pr-chev" viewBox="0 0 24 24" width="10" height="10" fill="currentColor"><path d="M8 5l8 7-8 7z"/></svg>
+          <svg class="pr-folder" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7z"/></svg>
+          <span class="project-name" id="projectName">workspace</span>
+        </button>
+        <div class="sessions" id="sessions"></div>
+      </div>
+    </div>
+
+    <div class="sb-foot">
+      <div class="update-banner hidden" id="updateBanner" role="status" aria-live="polite">
+        <div class="ub-row"><span class="ub-dot"></span><span class="ub-text" id="ubText"></span></div>
+        <div class="ub-bar hidden" id="ubBar"><i id="ubBarFill"></i></div>
+        <div class="ub-actions">
+          <button class="btn primary sm" id="ubPrimary">Unduh</button>
+          <button class="btn ghost sm" id="ubSecondary">Tutup</button>
+        </div>
+      </div>
+      <button class="panel-row" id="profileBtn" title="Profil &amp; pemakaian">
+        <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="8" r="4"/><path d="M4 20c0-3.5 3.6-6 8-6s8 2.5 8 6"/></svg>
+        <span class="pr-label">Profil</span>
+      </button>
+      <button class="panel-row" id="openSettings" title="Pengaturan">
+        <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3.2"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.9l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.9-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1-1.5 1.7 1.7 0 0 0-1.9.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.9 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1 1.7 1.7 0 0 0-.3-1.9l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.9.3h.1a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.9-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.9v.1a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg>
+        <span class="pr-label">Pengaturan</span>
+      </button>
+    </div>
+  </aside>
+
+  <main class="center" id="center">
+    <header class="topbar">
+      <button class="icon-btn burger" id="burger" aria-label="Buka sidebar" aria-expanded="false">
+        <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M4 7h16M4 12h16M4 17h16"/></svg>
+      </button>
+      <div class="title-row">
+        <span class="session-title" id="sessionTitle"></span>
+      </div>
+      <span class="spacer"></span>
+    </header>
+
+    <section class="page-view hidden" id="pageView">
+      <div class="page-head">
+        <button class="icon-btn page-back" id="pageBack" aria-label="Kembali ke percakapan" title="Kembali ke percakapan">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M15 18l-6-6 6-6"/></svg>
+        </button>
+        <div class="page-head-text"><h2 id="pageTitle"></h2><p class="page-sub" id="pageSub"></p></div>
+        <div class="page-actions" id="pageActions"></div>
+      </div>
+      <div class="page-body" id="pageBody"></div>
+    </section>
+
+    <div class="workspace-area">
+      <section class="chat" id="chat">
+        <div class="thread" id="thread"></div>
+      </section>
+
+      <aside class="rpanel hidden" id="rpanel">
+        <div class="rp-head">
+          <div class="rp-tabs">
+            <button class="rp-tab active" data-tab="files">File</button>
+            <button class="rp-tab" data-tab="output">Keluaran</button>
+          </div>
+          <button class="icon-btn" id="rpClose" aria-label="Tutup panel">✕</button>
+        </div>
+        <div class="rp-body" id="rpFiles">
+          <div class="rp-path" id="rpPath"></div>
+          <div class="rp-list" id="rpList"></div>
+          <pre class="rp-preview hidden" id="rpPreview"></pre>
+        </div>
+        <div class="rp-body hidden" id="rpOutput"></div>
+      </aside>
+    </div>
+
+    <footer class="composer" id="composer">
+      <div class="composer-stack">
+        <div class="hero" id="empty">
+          <h1 class="headline"><img class="headline-mark" src="/icon.svg" alt=""><span class="headline-title">Apa yang ingin Anda kerjakan?</span></h1>
+        </div>
+
+        <div class="hero-row">
+          <button class="seat" id="wsChip" title="Workspace">
+            <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7z"/></svg>
+            <span class="seat-label" id="wsName">workspace</span>
+          </button>
+
+          <div class="model-wrap">
+            <button class="seat" id="modelBtn" title="Model">
+              <span class="model-name" id="modelName">memuat…</span>
+              <svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M6 9l6 6 6-6"/></svg>
+            </button>
+            <div class="model-pop hidden" id="modelPop">
+              <div class="pop-search">
+                <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>
+                <input type="text" id="modelSearch" placeholder="Cari model…" autocomplete="off">
+              </div>
+              <div class="model-list" id="modelList"></div>
+            </div>
+          </div>
+        </div>
+
+        <div class="card">
+          <textarea id="input" rows="1" placeholder="Jelaskan apa yang ingin Anda buat" aria-label="Tulis pesan untuk cfcode"></textarea>
+          <div class="card-row">
+            <div class="tools">
+              <div class="plus-wrap">
+                <button class="plus-btn" id="plusBtn" aria-label="Tambah file atau jalankan perintah" title="Tambah file atau jalankan perintah">
+                  <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>
+                </button>
+                <div class="plus-pop hidden" id="plusPop">
+                  <button class="pop-item" id="panelBtn" title="Panel file">Panel file</button>
+                  <div class="pop-section">Backend</div>
+                  <div class="backend-row" id="backendRow" aria-label="Agent yang dipakai"></div>
+                </div>
+              </div>
+            </div>
+            <span class="spacer"></span>
+            <button class="send" id="send" aria-label="Kirim pesan">
+              <svg class="ico-send" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5M5 12l7-7 7 7"/></svg>
+              <svg class="ico-stop" viewBox="0 0 24 24" width="14" height="14" fill="currentColor"><rect x="6" y="6" width="12" height="12" rx="2"/></svg>
+            </button>
+          </div>
+        </div>
+
+        <div class="composer-dock" id="composerDock">
+          <span class="dock-pill-wrap" id="activityWrap">
+            <button class="dock-pill hidden" id="activityPill" type="button" aria-haspopup="dialog"></button>
+          </span>
+          <span class="dock-pill-wrap" id="usageWrap">
+            <button class="dock-pill hidden" id="usagePill" type="button" aria-haspopup="dialog"></button>
+          </span>
+          <span class="dock-pill-wrap" id="ctxWrap">
+            <button class="dock-pill" id="ctxMeter" type="button" title="Konteks terpakai">0%</button>
+          </span>
+          <div class="dock-dialog hidden" id="dockDialog" role="dialog"></div>
+        </div>
+      </div>
+    </footer>
+  </main>
+
+</div>
+
+<div class="scrim hidden" id="scrim"></div>
+
+<div class="modal hidden" id="settings" role="dialog" aria-modal="true" aria-label="Pengaturan">
+  <div class="modal-card">
+    <div class="modal-head">
+      <h3>Pengaturan</h3>
+      <button class="icon-btn" id="settingsClose" aria-label="Tutup">✕</button>
+    </div>
+    <div class="modal-body">
+      <div class="field">
+        <label for="sBase">Base URL</label>
+        <input id="sBase" type="url" placeholder="https://api.cfrouter.com/v1">
+      </div>
+      <div class="field">
+        <label for="sKey">API key <span id="keyState" class="muted"></span></label>
+        <input id="sKey" type="password" placeholder="sk-…" autocomplete="off">
+      </div>
+      <div class="field">
+        <label for="sModel">Model</label>
+        <input id="sModel" list="modelDatalist" placeholder="agnes-3.0-flash" autocomplete="off">
+        <datalist id="modelDatalist"></datalist>
+      </div>
+      <div class="field">
+        <label for="sTheme">Tema</label>
+        <select id="sTheme">
+          <option value="system">Ikut sistem</option>
+          <option value="light">Terang</option>
+          <option value="dark">Gelap</option>
+        </select>
+      </div>
+      <div class="field">
+        <label>Konteks</label>
+        <span class="ctx-meter" id="ctxMeterSettings" title="Perkiraan pemakaian konteks">0 / 0</span>
+      </div>
+      <label class="check-row">
+        <input id="sAuto" type="checkbox">
+        <span>Auto-approve semua tool tanpa konfirmasi</span>
+      </label>
+      <label class="check-row">
+        <input id="sFull" type="checkbox">
+        <span>Akses penuh — baca/ubah file &amp; jalankan perintah di seluruh komputer</span>
+      </label>
+      <div class="field">
+        <label for="sMaxTurns">Batas langkah per pesan (max_turns) — 1..1000</label>
+        <input id="sMaxTurns" type="number" min="1" max="1000" step="1" placeholder="200">
+      </div>
+      <div class="field">
+        <label for="sContextLimit">Batas konteks (token) — ringkas otomatis saat 80%</label>
+        <input id="sContextLimit" type="number" min="1000" max="10000000" step="1000" placeholder="100000">
+      </div>
+      <div class="section-label">Plugin <small id="pluginDir" class="muted"></small></div>
+      <div class="plugin-list" id="pluginList"></div>
+      <p class="muted small">Konfigurasi tersimpan di <code>~/.cfcode/config.json</code>. Di luar workspace, tool tetap meminta izin.</p>
+    </div>
+    <div class="modal-foot">
+      <button class="btn ghost" id="settingsClose2">Tutup</button>
+      <button class="btn primary" id="settingsSave">Simpan</button>
+    </div>
+  </div>
+</div>
+
+<div class="modal hidden" id="profileModal" role="dialog" aria-modal="true" aria-label="Profil dan pemakaian">
+  <div class="modal-card">
+    <div class="modal-head">
+      <h3>Profil &amp; pemakaian</h3>
+      <button class="icon-btn" id="profileClose" aria-label="Tutup">✕</button>
+    </div>
+    <div class="modal-body">
+      <div class="prof-head">
+        <span class="prof-key" id="pfKey">—</span>
+        <span class="muted small" id="pfName"></span>
+      </div>
+      <div class="prof-quota">
+        <div class="prof-bar"><i id="pfBar"></i></div>
+        <div class="prof-quota-row"><span id="pfQuotaText">Memuat…</span><span class="muted small" id="pfReset"></span></div>
+      </div>
+      <div class="prof-grid">
+        <div class="prof-card"><span class="muted small">Hari ini</span><b id="pfToday">—</b></div>
+        <div class="prof-card"><span class="muted small">7 hari</span><b id="pf7d">—</b></div>
+        <div class="prof-card"><span class="muted small">Total</span><b id="pfTotal">—</b></div>
+      </div>
+      <p class="muted small" id="pfTokens"></p>
+      <div class="section-label">Model teratas</div>
+      <div class="prof-models" id="pfModels"></div>
+      <p class="muted small" id="pfNote"></p>
+    </div>
+    <div class="modal-foot">
+      <button class="btn ghost hidden" id="pfUpdate">Periksa pembaruan</button>
+      <button class="btn ghost hidden" id="pfOpenFolder">Buka folder workspace</button>
+      <button class="btn ghost hidden" id="pfShowFolder">Tampilkan di folder</button>
+      <span class="spacer"></span>
+      <button class="btn ghost" id="pfRefresh">Segarkan</button>
+      <button class="btn primary" id="profileClose2">Tutup</button>
+    </div>
+  </div>
+</div>
+
+<div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+<script src="/app.js"></script>
+</body>
+</html>

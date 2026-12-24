@@ -1,0 +1,930 @@
+
+// Auto-update (electron-updater) untuk Windows NSIS dan Linux AppImage; paket
+// lain (.deb, macOS unsigned) memakai jalur manual: cek rilis GitHub → unduh
+// installer di dalam app (dengan progress) → buka file installer.
+function updaterSupported() {
+  if (!app.isPackaged) return false;
+  if (process.platform === "linux") return !!process.env.APPIMAGE;
+  if (process.platform === "darwin") return process.env.CFCODE_MAC_UPDATER === "1";
+  return true;
+}
+
+let updateCheckPromise = null;
+let updateWired = false;
+let updateInterval = null;
+let updateState = { status: "idle", version: "", percent: 0, message: "", fileName: "", path: "" };
+
+function broadcastUpdate() {
+  for (const s of sessions) {
+    if (s.win && !s.win.isDestroyed()) {
+      try { s.win.webContents.send("cfcode:update-status", updateState); } catch (_) {}
+    }
+  }
+}
+function setUpdateState(patch) {
+  updateState = { ...updateState, ...patch };
+  broadcastUpdate();
+}
+
+function compareSemver(a, b) {
+  const pa = String(a).replace(/^v/, "").split(".").map((n) => parseInt(n, 10) || 0);
+  const pb = String(b).replace(/^v/, "").split(".").map((n) => parseInt(n, 10) || 0);
+  for (let i = 0; i < 3; i++) {
+    if ((pa[i] || 0) !== (pb[i] || 0)) return (pa[i] || 0) > (pb[i] || 0) ? 1 : -1;
+  }
+  return 0;
+}
+
+function manualAssetName() {
+  if (process.platform === "darwin") return process.arch === "arm64" ? "cfcode-macos-arm64.zip" : "cfcode-macos-x64.zip";
+  if (process.platform === "linux") return process.arch === "x64" ? "cfcode-linux-amd64.deb" : "cfcode-linux-arm64.deb";
+  return "cfcode-setup-windows-x64.exe";
+}
+
+async function checkManualRelease() {
+  setUpdateState({ status: "checking", message: "" });
+  try {
+    const res = await fetch("https://api.github.com/repos/cfrouter/cfcode/releases/latest", {
+      headers: { "User-Agent": "cfcode/" + app.getVersion(), Accept: "application/vnd.github+json" },
+    });
+    if (!res.ok) throw new Error("HTTP " + res.status);
+    const data = await res.json();
+    const latest = String(data.tag_name || "").replace(/^v/, "");
+    if (!latest) throw new Error("tag rilis tidak terbaca");
+    if (compareSemver(latest, app.getVersion()) <= 0) {
+      setUpdateState({ status: "up-to-date", version: app.getVersion(), percent: 0 });
+      return;
+    }
+    const name = manualAssetName();
+    setUpdateState({
+      status: "manual-available",
+      version: latest,
+      percent: 0,
+      fileName: name,
+      path: "",
+      message: "",
+      url: `https://github.com/cfrouter/cfcode/releases/download/v${latest}/${name}`,
+    });
+  } catch (e) {
+    setUpdateState({ status: "error", message: "Gagal memeriksa pembaruan: " + (e && e.message) });
+  }
+}
+
+async function fetchText(url) {
+  return new Promise((resolve, reject) => {
+    const go = (u, redirects = 0) => {
+      const req = https.get(u, { headers: { "User-Agent": "cfcode/" + app.getVersion() } }, (res) => {
+        if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location && redirects < 5) {
+          res.resume();
+          go(new URL(res.headers.location, u).toString(), redirects + 1);
+          return;
+        }
+        if (res.statusCode !== 200) {
+          res.resume();
+          reject(new Error("HTTP " + res.statusCode));
+          return;
+        }
+        let body = "";
+        res.setEncoding("utf8");
+        res.on("data", (d) => { if (body.length < 256 * 1024) body += d; });
+        res.on("end", () => resolve(body));
+        res.on("error", reject);
+      });
+      req.on("error", reject);
+      req.setTimeout(30000, () => req.destroy(new Error("timeout")));
+    };
+    go(url);
+  });
+}
+
+function sha256File(file) {
+  return new Promise((resolve, reject) => {
+    const h = crypto.createHash("sha256");
+    const st = fs.createReadStream(file);
+    st.on("error", reject);
+    h.on("error", reject);
+    st.on("data", (d) => h.update(d));
+    st.on("end", () => resolve(h.digest("hex")));
+  });
+}
+
+async function downloadManualUpdate() {
+  const url = updateState.url;
+  if (!url) {
+    setUpdateState({ status: "error", message: "URL pembaruan tidak tersedia" });
+    return;
+  }
+  const dir = path.join(app.getPath("downloads"), "cfcode-updates");
+  try { fs.mkdirSync(dir, { recursive: true }); } catch (_) {}
+  const target = path.join(dir, `cfcode-${updateState.version}-${updateState.fileName}`);
+  const part = target + ".part";
+  setUpdateState({ status: "downloading", percent: 0, message: "" });
+  try {
+    // Checksum dari SHA256SUMS rilis yang sama (deteksi unduhan terpotong/rusak).
+    let expected = "";
+    try {
+      const sums = await fetchText(`https://github.com/cfrouter/cfcode/releases/download/v${updateState.version}/SHA256SUMS`);
+      for (const line of sums.split("\n")) {
+        const cols = line.trim().split(/\s+/);
+        if (cols.length === 2 && cols[1] === updateState.fileName && /^[0-9a-fA-F]{64}$/.test(cols[0])) {
+          expected = cols[0].toLowerCase();
+          break;
+        }
+      }
+    } catch (e) {
+      log("SHA256SUMS tidak bisa diambil: " + (e && e.message));
+    }
+    await new Promise((resolve, reject) => {
+      const go = (u, redirects = 0) => {
+        const req = https.get(u, { headers: { "User-Agent": "cfcode/" + app.getVersion() } }, (res) => {
+          if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location && redirects < 5) {
+            res.resume();
+            go(new URL(res.headers.location, u).toString(), redirects + 1);
+            return;
+          }
+          if (res.statusCode !== 200) {
+            res.resume();
+            reject(new Error("HTTP " + res.statusCode));
+            return;
+          }
+          const total = parseInt(res.headers["content-length"] || "0", 10);
+          const out = fs.createWriteStream(part);
+          let got = 0;
+          res.on("data", (d) => {
+            got += d.length;
+            if (total > 0) setUpdateState({ percent: Math.min(100, Math.round((got / total) * 100)) });
+          });
+          pipeline(res, out)
+            .then(() => {
+              if (!res.complete || (total > 0 && got !== total)) {
+                reject(new Error("unduhan terputus (diterima " + got + " dari " + total + " byte)"));
+                return;
+              }
+              resolve();
+            })
+            .catch((e) => reject(e));
+        });
+        req.on("error", reject);
+        req.setTimeout(60000, () => req.destroy(new Error("timeout")));
+      };
+      go(url);
+    });
+    if (expected) {
+      const actual = await sha256File(part);
+      if (actual !== expected) {
+        throw new Error("checksum SHA256 tidak cocok (unduhan tidak utuh)");
+      }
+    }
+    fs.renameSync(part, target);
+    setUpdateState({ status: "manual-downloaded", percent: 100, path: target, message: "" });
+  } catch (e) {
+    try { fs.rmSync(part, { force: true }); } catch (_) {}
+    setUpdateState({ status: "error", percent: 0, message: "Gagal mengunduh pembaruan: " + (e && e.message) });
+  }
+}
+
+function wireUpdater() {
+  if (updateWired) return;
+  updateWired = true;
+  autoUpdater.autoDownload = false;
+  autoUpdater.autoInstallOnAppQuit = true;
+  autoUpdater.on("error", (err) => {
+    log("updater error: " + (err && err.message));
+    setUpdateState({ status: "error", message: (err && err.message) || "kesalahan updater" });
+  });
+  autoUpdater.on("checking-for-update", () => setUpdateState({ status: "checking", message: "" }));
+  autoUpdater.on("update-not-available", () => setUpdateState({ status: "up-to-date", version: app.getVersion() }));
+  autoUpdater.on("update-available", (info) => {
+    log("update available " + info.version);
+    setUpdateState({ status: "available", version: info.version, percent: 0, message: "" });
+  });
+  autoUpdater.on("download-progress", (p) => setUpdateState({ status: "downloading", percent: Math.round(p.percent || 0) }));
+  autoUpdater.on("update-downloaded", (info) => {
+    log("update downloaded " + info.version);
+    setUpdateState({ status: "downloaded", version: info.version, percent: 100, message: "" });
+  });
+}
+
+// checkForUpdatesNow: hasil tersimpan di updateState dan di-broadcast ke Web UI
+// (banner update di sidebar). Manual check memakai dialog hanya untuk "terbaru"/error.
+async function checkForUpdatesNow() {
+  if (!updaterSupported()) {
+    await checkManualRelease();
+    return updateState;
+  }
+  wireUpdater();
+  if (updateCheckPromise) return updateCheckPromise;
+  setUpdateState({ status: "checking", message: "" });
+  updateCheckPromise = autoUpdater
+    .checkForUpdates()
+    .catch((e) => {
+      log("check update gagal: " + (e && e.message));
+      setUpdateState({ status: "error", message: (e && e.message) || "gagal memeriksa pembaruan" });
+    })
+    .finally(() => {
+      updateCheckPromise = null;
+    });
+  await updateCheckPromise;
+  return updateState;
+}
+
+async function downloadUpdateNow() {
+  if (updateState.status === "available") {
+    setUpdateState({ status: "downloading", percent: 0 });
+    try {
+      await autoUpdater.downloadUpdate();
+    } catch (e) {
+      setUpdateState({ status: "error", message: "Gagal mengunduh pembaruan: " + (e && e.message) });
+    }
+    return updateState;
+  }
+  if (updateState.status === "manual-available") {
+    await downloadManualUpdate();
+    return updateState;
+  }
+  return updateState;
+}
+
+function installUpdateNow() {
+  if (updateState.status === "downloaded") {
+    app.isQuitting = true;
+    autoUpdater.quitAndInstall();
+    return true;
+  }
+  if (updateState.status === "manual-downloaded" && updateState.path) {
+    shell.openPath(updateState.path);
+    return true;
+  }
+  return false;
+}
+
+// setupUpdater: cek saat start + tiap 4 jam.
+function setupUpdater() {
+  if (updateInterval) return;
+  checkForUpdatesNow().catch(() => {});
+  updateInterval = setInterval(() => {
+    checkForUpdatesNow().catch(() => {});
+  }, 4 * 60 * 60 * 1000);
+}
+
+// cfcode desktop — Electron shell untuk cfcode (server lokal Go + Web UI).
+const { app, BrowserWindow, Menu, dialog, shell, session, nativeTheme, ipcMain } = require("electron");
+const { autoUpdater } = require("electron-updater");
+const { spawn } = require("child_process");
+const crypto = require("crypto");
+const path = require("path");
+const fs = require("fs");
+const net = require("net");
+const http = require("http");
+const https = require("https");
+const { pipeline } = require("stream/promises");
+
+// Multi-sesi: maksimal 2 jendela, masing-masing dengan server cfcode sendiri
+// (state percakapan terpisah). Jendela pertama memakai port tersimpan; jendela
+// kedua memilih port acak tanpa menimpa port tersimpan.
+const MAX_SESSIONS = 2;
+const sessions = [];
+let focusedSession = null;
+let splash = null;
+let updaterWired = false;
+let shuttingDown = false;
+
+function dialogParent() {
+  if (focusedSession && focusedSession.win && !focusedSession.win.isDestroyed()) return focusedSession.win;
+  for (const s of sessions) if (s.win && !s.win.isDestroyed()) return s.win;
+  return splash || undefined;
+}
+
+function mainLogFile() {
+  try {
+    return path.join(app.getPath("userData"), "cfcode-main.log");
+  } catch (_) {
+    return "";
+  }
+}
+
+function log(msg) {
+  try {
+    const line = `[${new Date().toISOString()}] [cfcode] ${msg}`;
+    console.log(line);
+    const f = mainLogFile();
+    if (f) {
+      try {
+        if (fs.existsSync(f) && fs.statSync(f).size > 1024 * 1024) fs.truncateSync(f, 0);
+        const fd = fs.openSync(f, "a", 0o600);
+        try {
+          fs.writeSync(fd, line + "\n");
+        } finally {
+          fs.closeSync(fd);
+        }
+        try { fs.chmodSync(f, 0o600); } catch (_) {}
+      } catch (_) {}
+    }
+  } catch (_) {}
+}
+
+// ensureWritableDir: folder ada + bisa ditulis (probe file kecil lalu dihapus).
+function ensureWritableDir(dir) {
+  if (!dir || typeof dir !== "string") return false;
+  try {
+    fs.mkdirSync(dir, { recursive: true });
+    const probe = path.join(dir, `.cfcode-write-${process.pid}-${Date.now()}`);
+    fs.writeFileSync(probe, "");
+    fs.unlinkSync(probe);
+    return true;
+  } catch (_) {
+    return false;
+  }
+}
+
+function freePort() {
+  return new Promise((resolve, reject) => {
+    const srv = net.createServer();
+    srv.once("error", reject);
+    srv.listen(0, "127.0.0.1", () => {
+      const port = srv.address().port;
+      srv.close(() => resolve(port));
+    });
+  });
+}
+
+// Port stabil: origin (http://127.0.0.1:PORT) harus tetap antar-launch supaya
+// localStorage (tema, sidebar ciut) dan service worker tidak hilang.
+function portFile() {
+  return path.join(app.getPath("userData"), "port");
+}
+function portFree(port) {
+  return new Promise((resolve) => {
+    const srv = net.createServer();
+    srv.once("error", () => resolve(false));
+    srv.listen(port, "127.0.0.1", () => srv.close(() => resolve(true)));
+  });
+}
+async function pickPort(preferSaved = true) {
+  let saved = 0;
+  if (preferSaved) {
+    try {
+      saved = parseInt(fs.readFileSync(portFile(), "utf8").trim(), 10);
+    } catch (_) {}
+  }
+  if (preferSaved && Number.isInteger(saved) && saved >= 1024 && saved < 65536 && (await portFree(saved))) return saved;
+  for (let i = 0; i < 60; i++) {
+    const p = 20000 + Math.floor(Math.random() * 40000);
+    if (await portFree(p)) {
+      if (preferSaved) {
+        try {
+          fs.writeFileSync(portFile(), String(p));
+        } catch (_) {}
+      }
+      return p;
+    }
+  }
+  return freePort();
+}
+
+// Di app terpaket, binary WAJIB dari resources (jangan jatuh ke PATH — PATH hijack).
+function serverBinary() {
+  const exe = process.platform === "win32" ? "cfcode.exe" : "cfcode";
+  if (app.isPackaged) {
+    const p = path.join(process.resourcesPath, "cfcode", exe);
+    if (fs.existsSync(p)) return p;
+    throw new Error("binary cfcode tidak ditemukan di " + p);
+  }
+  const candidates = [
+    path.join(__dirname, "..", "dist", `cfcode-${process.platform === "win32" ? "windows" : process.platform}-${process.arch === "x64" ? "amd64" : process.arch}${process.platform === "win32" ? ".exe" : ""}`),
+    path.join(__dirname, "..", "dist", exe),
+  ];
+  for (const c of candidates) if (fs.existsSync(c)) return c;
+  throw new Error("binary cfcode (dev) tidak ditemukan di dist/");
+}
+
+function getJSON(port, token, timeoutMs = 800) {
+  return new Promise((resolve, reject) => {
+    const req = http.get(
+      { host: "127.0.0.1", port, path: "/api/config", timeout: timeoutMs, headers: { "X-Cfcode-Token": token } },
+      (res) => {
+        let body = "";
+        res.setEncoding("utf8");
+        res.on("data", (d) => {
+          if (body.length < 8192) body += d;
+        });
+        res.on("end", () => {
+          if (res.statusCode !== 200) return reject(new Error("HTTP " + res.statusCode));
+          try {
+            resolve(JSON.parse(body));
+          } catch (e) {
+            reject(e);
+          }
+        });
+        res.on("error", reject);
+      }
+    );
+    req.on("error", reject);
+    req.on("timeout", () => {
+      req.destroy(new Error("timeout"));
+    });
+  });
+}
+
+async function waitForServer(port, token, timeoutMs = 30000) {
+  const deadline = Date.now() + timeoutMs;
+  let lastErr = null;
+  while (Date.now() < deadline) {
+    try {
+      const meta = await getJSON(port, token);
+      if (meta && meta.app === "cfcode") return;
+      lastErr = new Error("respons bukan dari cfcode");
+    } catch (e) {
+      lastErr = e;
+    }
+    await new Promise((r) => setTimeout(r, 150));
+  }
+  throw lastErr || new Error("server lokal tidak merespons");
+}
+
+function openLogFile() {
+  const logFile = path.join(app.getPath("userData"), "cfcode-server.log");
+  try {
+    const st = fs.statSync(logFile);
+    if (st.size > 2 * 1024 * 1024) fs.truncateSync(logFile, 0);
+  } catch (_) {}
+  try { fs.chmodSync(logFile, 0o600); } catch (_) {}
+  return logFile;
+}
+
+function workspaceDir() {
+  const settingsFile = path.join(app.getPath("userData"), "workspace.json");
+  let saved = "";
+  try {
+    saved = JSON.parse(fs.readFileSync(settingsFile, "utf8")).workspace || "";
+  } catch (_) {}
+  const override = process.env.CFCODE_WORKSPACE;
+  const fallback = path.join(app.getPath("home"), "cfcode-workspace");
+  const candidates = [override && override.trim(), saved, fallback].filter(Boolean);
+  for (const dir of candidates) {
+    if (ensureWritableDir(dir)) {
+      if (dir !== saved && dir !== override) {
+        if (saved || override) log("workspace tersimpan tidak bisa dipakai, pindah ke " + dir);
+        saveWorkspace(dir);
+      }
+      return dir;
+    }
+    log("workspace tidak bisa dipakai (lewati): " + dir);
+  }
+  return fallback;
+}
+
+// folderArg: dukungan `cfcode-desktop /path/kerja` (hanya app terpaket).
+function folderArg() {
+  if (!app.isPackaged) return "";
+  for (const a of process.argv.slice(1)) {
+    if (!a || a.startsWith("-")) continue;
+    try {
+      if (fs.statSync(a).isDirectory()) return path.resolve(a);
+    } catch (_) {}
+  }
+  return "";
+}
+
+function windowStateFile() {
+  return path.join(app.getPath("userData"), "window.json");
+}
+function loadWindowState() {
+  try {
+    const s = JSON.parse(fs.readFileSync(windowStateFile(), "utf8"));
+    if (Number.isFinite(s.width) && Number.isFinite(s.height) && s.width >= 400 && s.height >= 300) return s;
+  } catch (_) {}
+  return { width: 1280, height: 860 };
+}
+function saveWindowState(win) {
+  if (!win || win.isDestroyed()) return;
+  try {
+    const maximized = win.isMaximized();
+    const b = maximized ? win.getNormalBounds() : win.getBounds();
+    fs.writeFileSync(windowStateFile(), JSON.stringify({ ...b, maximized }));
+  } catch (_) {}
+}
+
+function saveWorkspace(dir) {
+  try {
+    fs.writeFileSync(path.join(app.getPath("userData"), "workspace.json"), JSON.stringify({ workspace: dir }));
+  } catch (_) {}
+}
+
+function waitExit(proc, ms) {
+  return new Promise((resolve) => {
+    if (!proc || proc.exitCode !== null || proc.signalCode !== null) return resolve(true);
+    const onExit = () => { clearTimeout(t); resolve(true); };
+    const t = setTimeout(() => { proc.removeListener("exit", onExit); resolve(false); }, ms);
+    proc.once("exit", onExit);
+  });
+}
+
+// Hentikan satu proses server: SIGTERM lalu SIGKILL bila perlu.
+// expectedStop menandai proses itu memang dihentikan sengaja (bukan crash),
+// supaya listener exit-nya tidak memicu dialog error/app.quit.
+async function stopServerProc(proc, expectedStop = true) {
+  if (!proc) return;
+  if (expectedStop) proc.expectedStop = true;
+  try { proc.kill(); } catch (_) {}
+  if (await waitExit(proc, 4000)) return;
+  try { proc.kill("SIGKILL"); } catch (_) {}
+  await waitExit(proc, 2000);
+}
+
+// spawnServer menjalankan satu proses `cfcode web` di workspace tertentu.
+async function spawnServer(ws, preferSavedPort) {
+  const port = await pickPort(preferSavedPort);
+  const token = crypto.randomBytes(24).toString("hex");
+  const nonce = crypto.randomBytes(16).toString("hex");
+  const bin = serverBinary();
+  const logFile = openLogFile();
+  const fd = fs.openSync(logFile, "a", 0o600);
+  let proc;
+  try {
+    proc = spawn(bin, ["web", "--port", `127.0.0.1:${port}`], {
+      cwd: ws,
+      windowsHide: true,
+      stdio: ["ignore", fd, fd],
+      env: { ...process.env, CFCODE_WEB_TOKEN: token, CFCODE_ONCE_NONCE: nonce, CFCODE_DESKTOP: "1" },
+    });
+  } finally {
+    try { fs.closeSync(fd); } catch (_) {}
+  }
+  const sess = { proc, port, token, nonce, origin: `http://127.0.0.1:${port}`, workspace: ws, win: null };
+  proc.expectedStop = true;
+  let failStart;
+  const startFailed = new Promise((_, reject) => { failStart = reject; });
+  startFailed.catch(() => {});
+  proc.on("error", (err) => {
+    if (proc.expectedStop) return;
+    log("server lokal error: " + (err && err.message));
+    failStart(err);
+  });
+  proc.on("exit", (code) => {
+    if (proc.expectedStop) {
+      failStart(new Error("server lokal berhenti (exit " + code + ")"));
+      return;
+    }
+    if (shuttingDown) return;
+    log("server sesi berhenti tak terduga (exit " + code + ")");
+    if (sess.win && !sess.win.isDestroyed()) {
+      dialog.showErrorBox("cfcode", "Proses cfcode berhenti (exit " + code + ").\nLog: " + logFile);
+      sess.win.close();
+    } else if (sessions.length <= 1) {
+      app.quit();
+    }
+  });
+  try {
+    await Promise.race([waitForServer(port, token), startFailed]);
+  } catch (err) {
+    await stopServerProc(proc);
+    throw err;
+  }
+  proc.expectedStop = false;
+  return sess;
+}
+
+// restartSession: ganti server satu sesi (workspace sama / baru), rollback
+// ditangani pemanggil.
+async function restartSession(sess, ws) {
+  try {
+    if (sess.proc && sess.proc.exitCode === null && sess.proc.signalCode === null) await stopServerProc(sess.proc);
+    let next;
+    try {
+      next = await spawnServer(ws, true);
+    } catch (err) {
+      log("restart sesi gagal: " + (err && err.message));
+      next = await spawnServer(ws, true);
+    }
+    sess.proc = next.proc;
+    sess.port = next.port;
+    sess.token = next.token;
+    sess.nonce = next.nonce;
+    sess.origin = next.origin;
+    sess.workspace = ws;
+    if (sess.win && !sess.win.isDestroyed()) sess.win.loadURL(`${sess.origin}/?n=${sess.nonce}`);
+    return true;
+  } catch (err) {
+    log("restart sesi gagal total: " + (err && err.message));
+    return false;
+  }
+}
+
+// Pilih folder kerja untuk sesi yang sedang fokus.
+let pickWorkspaceBusy = false;
+async function pickWorkspace() {
+  if (pickWorkspaceBusy) return;
+  const sess = focusedSession || sessions[0];
+  if (!sess) return;
+  pickWorkspaceBusy = true;
+  try {
+    const res = await dialog.showOpenDialog(dialogParent(), { properties: ["openDirectory", "createDirectory"] });
+    if (res.canceled || !res.filePaths.length) return;
+    const chosen = res.filePaths[0];
+    if (!ensureWritableDir(chosen)) {
+      log("folder kerja tidak bisa ditulis: " + chosen);
+      await dialog.showMessageBox(dialogParent(), {
+        type: "error",
+        title: "cfcode",
+        message: "Folder kerja tidak bisa ditulis",
+        detail: chosen + "\n\nPilih folder lain atau periksa izin akses.",
+      });
+      return;
+    }
+    const prev = sess.workspace || workspaceDir();
+    saveWorkspace(chosen);
+    const ok = await restartSession(sess, chosen);
+    if (!ok) {
+      saveWorkspace(prev);
+      const recovered = await restartSession(sess, prev);
+      await dialog.showMessageBox(dialogParent(), {
+        type: "error",
+        title: "cfcode",
+        message: recovered ? "Gagal pindah folder kerja — dikembalikan ke folder sebelumnya" : "Gagal memuat ulang server lokal",
+        detail: "Folder: " + chosen + "\nFolder sebelumnya: " + prev,
+      });
+    }
+  } finally {
+    pickWorkspaceBusy = false;
+  }
+}
+
+async function checkUpdatesManual() {
+  const st = await checkForUpdatesNow();
+  if (st.status === "up-to-date") {
+    dialog.showMessageBox(dialogParent(), { title: "cfcode", message: `Sudah versi terbaru (${app.getVersion()}).` });
+  } else if (st.status === "error") {
+    dialog.showMessageBox(dialogParent(), { type: "error", title: "cfcode", message: "Gagal memeriksa pembaruan: " + (st.message || "") });
+  }
+  // status available/downloading/downloaded ditampilkan di banner dalam app
+}
+
+function iconPath() {
+  const p = path.join(__dirname, "build", "icon.png");
+  return fs.existsSync(p) ? p : undefined;
+}
+
+// Splash memakai data: URL → Chromium menolak subresource file:// dari origin
+// opaque, jadi ikon harus ditanam sebagai data URI base64.
+function iconDataUri() {
+  try {
+    const p = path.join(__dirname, "build", "icon.png");
+    if (!fs.existsSync(p)) return "";
+    return `<img src="data:image/png;base64,${fs.readFileSync(p).toString("base64")}" alt="cfcode">`;
+  } catch (_) {
+    return "";
+  }
+}
+
+// Palet mengikuti tema cfrouter.com (sama dengan Web UI): terang krem gading,
+// gelap #0a0a0a, aksen ember #ff6b00. Dipilih dari tema sistem.
+function palette() {
+  const dark = nativeTheme.shouldUseDarkColors;
+  return dark
+    ? { bg: "#0a0a0a", text: "#fafafa", sub: "#a3a3a3", bar: "rgba(255,255,255,.13)", accent: "#ff6b00" }
+    : { bg: "#f7f4ec", text: "#141414", sub: "#6f6a5f", bar: "rgba(20,20,20,.14)", accent: "#ff6b00" };
+}
+
+function createSplash() {
+  const c = palette();
+  splash = new BrowserWindow({
+    width: 360,
+    height: 300,
+    frame: false,
+    transparent: false,
+    backgroundColor: c.bg,
+    resizable: false,
+    show: true,
+    alwaysOnTop: true,
+    skipTaskbar: false,
+    title: "cfcode",
+  });
+  const html = `<!doctype html><html><head><meta charset="utf-8"><style>
+    body{margin:0;height:100vh;background:${c.bg};color:${c.text};
+         font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","Helvetica Neue",Helvetica,Arial,sans-serif;
+         display:flex;flex-direction:column;align-items:center;justify-content:center;gap:14px}
+    img{width:104px;height:104px;border-radius:24px}
+    .name{font-family:Georgia,"Times New Roman",serif;font-size:30px;letter-spacing:-.02em;font-weight:400}
+    .sub{font-size:12px;color:${c.sub}}
+    .bar{width:150px;height:3px;border-radius:2px;background:${c.bar};overflow:hidden}
+    .bar i{display:block;width:40%;height:100%;background:${c.accent};animation:slide 1.1s ease-in-out infinite}
+    @keyframes slide{0%{transform:translateX(-100%)}100%{transform:translateX(350%)}}
+  </style></head><body>
+    ${iconDataUri()}
+    <div class="name">cfcode</div>
+    <div class="sub">menyiapkan ruang kerja…</div>
+    <div class="bar"><i></i></div>
+  </body></html>`;
+  splash.loadURL("data:text/html;charset=utf-8," + encodeURIComponent(html));
+  splash.on("closed", () => {
+    splash = null;
+  });
+}
+
+function showAbout() {
+  dialog
+    .showMessageBox(dialogParent(), {
+      type: "info",
+      title: "Tentang cfcode",
+      message: "cfcode " + app.getVersion(),
+      detail: "Coding agent untuk CFrouter — berjalan di perangkat Anda.\nElectron " + process.versions.electron,
+      buttons: ["OK", "Buka halaman rilis"],
+      defaultId: 0,
+      cancelId: 0,
+    })
+    .then((r) => {
+      if (r.response === 1) shell.openExternal("https://github.com/cfrouter/cfcode/releases/latest");
+    })
+    .catch(() => {});
+}
+
+function openProfileInWindow() {
+  const sess = focusedSession || sessions[0];
+  if (!sess || !sess.win) return;
+  sess.win.webContents
+    .executeJavaScript("window.__cfcodeOpenProfile && window.__cfcodeOpenProfile()")
+    .catch(() => {});
+}
+
+function createSessionWindow(sess) {
+  const wsState = loadWindowState();
+  const idx = sessions.length;
+  const opts = {
+    width: wsState.width,
+    height: wsState.height,
+    minWidth: 900,
+    minHeight: 600,
+    backgroundColor: palette().bg,
+    title: "cfcode",
+    icon: iconPath(),
+    autoHideMenuBar: true,
+    show: false,
+    webPreferences: {
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: true,
+      spellcheck: false,
+      preload: path.join(__dirname, "preload.js"),
+    },
+  };
+  if (Number.isFinite(wsState.x) && Number.isFinite(wsState.y)) {
+    opts.x = wsState.x + idx * 24;
+    opts.y = wsState.y + idx * 24;
+  }
+  const win = new BrowserWindow(opts);
+  sess.win = win;
+  const sameOrigin = (raw) => {
+    try {
+      return !!sess.origin && new URL(raw).origin === sess.origin;
+    } catch (_) {
+      return false;
+    }
+  };
+  win.once("ready-to-show", () => {
+    if (splash) {
+      try { splash.close(); } catch (_) {}
+      splash = null;
+    }
+    if (wsState.maximized) win.maximize();
+    win.show();
+  });
+  win.on("focus", () => { focusedSession = sess; });
+  win.on("close", () => saveWindowState(win));
+  win.on("closed", () => {
+    sess.win = null;
+    const i = sessions.indexOf(sess);
+    if (i >= 0) sessions.splice(i, 1);
+    if (focusedSession === sess) focusedSession = sessions[0] || null;
+    stopServerProc(sess.proc, true).catch(() => {});
+    if (sessions.length === 0) app.quit();
+  });
+  win.webContents.setWindowOpenHandler(({ url }) => {
+    if (/^https?:\/\//.test(url) && !sameOrigin(url)) shell.openExternal(url);
+    return { action: "deny" };
+  });
+  win.webContents.on("will-navigate", (event, url) => {
+    if (!sameOrigin(url)) {
+      event.preventDefault();
+      if (/^https?:\/\//.test(url)) shell.openExternal(url);
+    }
+  });
+  win.webContents.on("did-finish-load", () => {
+    try { win.webContents.send("cfcode:update-status", updateState); } catch (_) {}
+  });
+  win.loadURL(`${sess.origin}/?n=${sess.nonce}`);
+  focusedSession = sess;
+}
+
+// openSession membuka jendela baru dengan server cfcode sendiri (maks 2).
+let openSessionBusy = false;
+async function openSession() {
+  if (openSessionBusy) return null;
+  openSessionBusy = true;
+  try {
+    if (sessions.length >= MAX_SESSIONS) {
+    const target = focusedSession && focusedSession.win ? focusedSession.win : dialogParent();
+    if (target && !target.isDestroyed()) {
+      if (target.isMinimized && target.isMinimized()) target.restore();
+      target.focus && target.focus();
+    }
+    return null;
+  }
+    const isFirst = sessions.length === 0;
+    const ws = workspaceDir();
+    const sess = await spawnServer(ws, isFirst);
+    sessions.push(sess);
+    createSessionWindow(sess);
+    return sess;
+  } finally {
+    openSessionBusy = false;
+  }
+}
+
+function buildMenu() {
+  const menu = Menu.buildFromTemplate([
+    {
+      label: "cfcode",
+      submenu: [
+        { label: "Jendela baru (sesi baru)", accelerator: "CmdOrCtrl+Shift+N", click: () => openSession().catch((e) => log("gagal buka sesi: " + e.message)) },
+        { type: "separator" },
+        { label: "Profil & pemakaian", click: () => openProfileInWindow() },
+        { label: "Pilih folder kerja…", accelerator: "CmdOrCtrl+O", click: () => pickWorkspace() },
+        { type: "separator" },
+        { label: "Periksa pembaruan…", click: () => checkUpdatesManual() },
+        { label: "Muat ulang", accelerator: "CmdOrCtrl+R", click: () => focusedSession && focusedSession.win && focusedSession.win.reload() },
+        { type: "separator" },
+        { label: "Tentang cfcode", click: () => showAbout() },
+        ...(process.platform === "darwin" ? [{ role: "hide" }] : []),
+        { role: "quit", label: "Keluar" },
+      ],
+    },
+    { label: "Edit", submenu: [{ role: "copy", label: "Salin" }, { role: "paste", label: "Tempel" }, { role: "selectAll", label: "Pilih semua" }] },
+  ]);
+  Menu.setApplicationMenu(menu);
+}
+
+const gotLock = app.requestSingleInstanceLock();
+if (!gotLock) {
+  app.quit();
+} else {
+  app.on("second-instance", () => {
+    openSession().catch((e) => log("second-instance gagal: " + (e && e.message)));
+  });
+
+  app.whenReady().then(async () => {
+    if (process.platform === "win32" && typeof app.setAppUserModelId === "function") {
+      app.setAppUserModelId("id.cfrouter.cfcode");
+    }
+    if (process.platform === "darwin" && typeof app.setAboutPanelOptions === "function") {
+      app.setAboutPanelOptions({
+        applicationName: "cfcode",
+        applicationVersion: app.getVersion(),
+        copyright: "Copyright © 2026 CFrouter",
+        website: "https://cfrouter.com",
+      });
+    }
+    ipcMain.handle("cfcode:open-workspace", async (ev) => {
+      const sess = sessions.find((s) => s.win && s.win.webContents === ev.sender);
+      return shell.openPath((sess && sess.workspace) || workspaceDir());
+    });
+    ipcMain.handle("cfcode:update-status", async () => updateState);
+    ipcMain.handle("cfcode:update-check", async () => {
+      await checkForUpdatesNow();
+      return updateState;
+    });
+    ipcMain.handle("cfcode:update-download", async () => downloadUpdateNow());
+    ipcMain.handle("cfcode:update-install", async () => installUpdateNow());
+    ipcMain.handle("cfcode:show-workspace", async (ev) => {
+      const sess = sessions.find((s) => s.win && s.win.webContents === ev.sender);
+      shell.showItemInFolder((sess && sess.workspace) || workspaceDir());
+    });
+    const argDir = folderArg();
+    if (argDir && ensureWritableDir(argDir)) saveWorkspace(argDir);
+    // Tolak semua permintaan izin kecuali clipboard tulis (tombol Salin kode).
+    const allowPerm = (p) => p === "clipboard-sanitized-write";
+    session.defaultSession.setPermissionRequestHandler((_wc, permission, callback) => callback(allowPerm(permission)));
+    session.defaultSession.setPermissionCheckHandler((_wc, permission) => allowPerm(permission));
+    buildMenu();
+    createSplash();
+    try {
+      await openSession();
+      setTimeout(setupUpdater, 3000);
+    } catch (err) {
+      if (splash) splash.close();
+      dialog.showErrorBox("cfcode", "Gagal membuka aplikasi: " + err.message);
+      app.quit();
+    }
+  });
+
+  app.on("window-all-closed", () => app.quit());
+  app.on("before-quit", () => {
+    app.isQuitting = true;
+    shuttingDown = true;
+    for (const s of sessions) {
+      if (s.proc && !s.proc.killed) {
+        try { s.proc.kill(); } catch (_) {}
+      }
+    }
+  });
+}

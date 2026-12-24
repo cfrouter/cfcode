@@ -1,0 +1,8 @@
+dist/
+node_modules/
+*.blockmap
+.DS_Store
+desktop/cfg-*.json
+desktop/build/*.ico
+desktop/build/*.icns
+*.tmp

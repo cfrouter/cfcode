@@ -1,0 +1,126 @@
+name: ci
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  go:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version: "1.23"
+      - name: Vet & format
+        run: |
+          go vet ./...
+          test -z "$(gofmt -l .)" || (gofmt -l . && exit 1)
+      - name: Test (race)
+        run: go test -race -count=1 ./...
+      - name: Cross-compile check
+        run: |
+          set -euo pipefail
+          for t in linux/amd64 darwin/arm64 windows/amd64 android/arm64; do
+            GOOS=${t%/*} GOARCH=${t#*/} CGO_ENABLED=0 go build -trimpath -o /tmp/cfcode-${t%/*}-${t#*/} .
+          done
+      - name: Staticcheck
+        run: |
+          go install honnef.co/go/tools/cmd/staticcheck@latest
+          staticcheck ./...
+      - name: Lockfile registry check
+        run: |
+          python3 - <<'PY'
+          import json, sys
+          lock = json.load(open("desktop/package-lock.json"))
+          bad = [v["resolved"] for v in lock["packages"].values()
+                 if v.get("resolved") and "registry.npmjs.org" not in v["resolved"]]
+          if bad:
+              print("resolved non-npmjs:", bad[:5])
+              sys.exit(1)
+          PY
+      - name: JS syntax check
+        run: |
+          node --check webui/app.js
+          node --check webui/sw.js
+          node --check desktop/main.js
+          node --check scripts/e2e_web.mjs
+
+  e2e:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version: "1.23"
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "22"
+      - name: Build CLI binary
+        run: CGO_ENABLED=0 go build -trimpath -o dist/cfcode-linux-amd64 .
+      - name: Install Playwright + Chromium
+        run: |
+          mkdir -p /tmp/e2e
+          cd /tmp/e2e
+          npm init -y >/dev/null
+          npm i playwright@1.49.1 --no-audit --no-fund
+          npx playwright install --with-deps chromium
+          cp "$GITHUB_WORKSPACE/scripts/e2e_web.mjs" /tmp/e2e/e2e_web.mjs
+      - name: Run Web UI E2E
+        env:
+          CFCODE_BIN: ${{ github.workspace }}/dist/cfcode-linux-amd64
+        run: cd /tmp/e2e && node e2e_web.mjs
+
+  package-linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version: "1.23"
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "22"
+      - name: Build CLI binary
+        run: CGO_ENABLED=0 go build -trimpath -o dist/cfcode-linux-amd64 .
+      - name: Build Linux desktop package
+        run: |
+          set -euo pipefail
+          cd desktop
+          npm ci --no-audit --no-fund
+          VER="$(tr -d '\n' < ../VERSION)" ./build_cfgs.sh linux
+      - name: Verify package artifacts
+        run: |
+          set -euo pipefail
+          ls -lh dist/electron
+          test -f dist/electron/cfcode-linux-amd64.deb
+          test -f dist/electron/latest-linux.yml
+      - name: Smoke test desktop app (headless)
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq xvfb libgtk-3-0 libnotify4 libnss3 libxss1 libxtst6 libatspi2.0-0 libsecret-1-0 \
+            libgbm1 libasound2t64 libatk1.0-0 libatk-bridge2.0-0 libcups2 libdrm2 libxkbcommon0 \
+            libxcomposite1 libxdamage1 libxfixes3 libxrandr2 libpango-1.0-0 libcairo2
+          mkdir -p /tmp/cfdeb /tmp/cfhome/.config /tmp/cfrt
+          chmod 700 /tmp/cfrt
+          dpkg-deb -x dist/electron/cfcode-linux-amd64.deb /tmp/cfdeb
+          HOME=/tmp/cfhome XDG_CONFIG_HOME=/tmp/cfhome/.config XDG_RUNTIME_DIR=/tmp/cfrt \
+            timeout 30s xvfb-run -a /tmp/cfdeb/opt/cfcode/cfcode --no-sandbox > /tmp/desktop-smoke.log 2>&1 || true
+          SRVLOG="$(find /tmp/cfhome -name cfcode-server.log | head -1)"
+          if [ -z "$SRVLOG" ]; then
+            echo "== desktop-smoke.log =="; cat /tmp/desktop-smoke.log; exit 1
+          fi
+          grep -q "cfcode web" "$SRVLOG" || { cat /tmp/desktop-smoke.log; exit 1; }

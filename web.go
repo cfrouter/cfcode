@@ -1,0 +1,1621 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"crypto/subtle"
+	"embed"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+	"unicode/utf8"
+)
+
+//go:embed webui
+var webAssets embed.FS
+
+type pendingApproval struct {
+	name   string
+	args   map[string]any
+	ch     chan bool
+	always bool
+}
+
+type termEntry struct {
+	Cmd    string `json:"cmd"`
+	Output string `json:"output"`
+	At     string `json:"at"`
+}
+
+type webServer struct {
+	mu        sync.Mutex
+	terminals []termEntry
+	cfg       Config
+	msgs      []Message
+	busy      bool
+	// sessionName = nama file sesi aktif di ~/.cfcode/sessions (kosong = belum ada).
+	// Semua pesan dalam satu percakapan menimpa file yang sama.
+	sessionName string
+	// approveAlways = user menekan "Selalu izinkan" untuk sesi Web ini
+	// (tidak ditulis ke config; hilang saat Sesi baru / reset / load sesi lain).
+	approveAlways bool
+	abort         context.CancelFunc // membatalkan turn yang sedang berjalan (/api/abort)
+	token         string
+	allowedHosts  map[string]bool
+	pendingM      sync.Mutex
+	pending       map[string]*pendingApproval
+	sseMu         sync.Mutex // ResponseWriter/Flusher tidak aman untuk goroutine ganda
+	// Cache daftar sesi: polling /api/sessions tidak perlu decode ulang file
+	// yang tidak berubah.
+	sessMu    sync.Mutex
+	sessSig   string
+	sessCache []byte
+}
+
+var webToken string
+
+// titleMu melindungi operasi baca-ubah-tulis file .titles.json (rename/delete)
+// agar dua request bersamaan tidak saling menimpa.
+var titleMu sync.Mutex
+var configMu sync.Mutex
+
+var (
+	onceNonceMu sync.Mutex
+	onceNonce   string
+)
+
+// setOnceNonce menyiapkan nonce sekali pakai (dipakai `cfcode desktop` supaya
+// token sesi tidak pernah muncul sebagai argumen baris perintah browser).
+func setOnceNonce(n string) {
+	onceNonceMu.Lock()
+	onceNonce = n
+	onceNonceMu.Unlock()
+}
+
+func consumeOnceNonce(n string) bool {
+	if n == "" {
+		return false
+	}
+	onceNonceMu.Lock()
+	defer onceNonceMu.Unlock()
+	if onceNonce != "" && tokenEqual(n, onceNonce) {
+		onceNonce = ""
+		return true
+	}
+	return false
+}
+
+var webTokenOnce sync.Once
+
+func ensureWebToken() string {
+	webTokenOnce.Do(func() {
+		if v := os.Getenv("CFCODE_ONCE_NONCE"); v != "" {
+			setOnceNonce(v)
+		}
+		if v := os.Getenv("CFCODE_WEB_TOKEN"); len(v) >= 16 {
+			webToken = v
+		} else {
+			if v := os.Getenv("CFCODE_WEB_TOKEN"); v != "" {
+				fmt.Fprintf(os.Stderr, "peringatan: CFCODE_WEB_TOKEN terlalu pendek (<16 karakter), memakai token acak")
+			}
+			webToken = randHex(24)
+		}
+	})
+	return webToken
+}
+
+// tokenEqual membandingkan token secara constant-time.
+// sessionCookie membuat cookie sesi Web UI. MaxAge 30 hari supaya PWA yang
+// dipasang (standalone) tetap bisa dibuka setelah browser ditutup; token tetap
+// berganti tiap proses server.
+func sessionCookie(token string) *http.Cookie {
+	return &http.Cookie{Name: "cfcode_token", Value: token, Path: "/", HttpOnly: true, SameSite: http.SameSiteStrictMode, MaxAge: 30 * 24 * 3600}
+}
+
+func tokenEqual(a, b string) bool {
+	return subtle.ConstantTimeCompare([]byte(a), []byte(b)) == 1
+}
+
+func newWebServer(cfg Config, allowedHosts []string) *webServer {
+	hosts := map[string]bool{}
+	for _, h := range allowedHosts {
+		hosts[strings.ToLower(h)] = true
+	}
+	tok := ensureWebToken()
+	setActiveSecrets(cfg.APIKey, tok)
+	return &webServer{cfg: cfg, token: tok, allowedHosts: hosts, pending: map[string]*pendingApproval{}}
+}
+
+func writeJSON(w http.ResponseWriter, code int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(code)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func randID() string {
+	return randHex(6)
+}
+
+func (s *webServer) emitSSE(w http.ResponseWriter, fl http.Flusher, kind string, data map[string]any) {
+	if data == nil {
+		data = map[string]any{}
+	}
+	data["type"] = kind
+	b, _ := json.Marshal(data)
+	s.sseMu.Lock()
+	defer s.sseMu.Unlock()
+	// Deadline tulis: client yang macet (tab dibekukan / koneksi TCP nyangkut)
+	// tidak boleh membuat handler menggantung selamanya → s.busy ikut nyangkut
+	// dan semua aksi lain mentok "Tunggu permintaan selesai".
+	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(15 * time.Second))
+	if _, err := fmt.Fprintf(w, "data: %s\n\n", b); err != nil {
+		s.mu.Lock()
+		cancel := s.abort
+		s.mu.Unlock()
+		if cancel != nil {
+			cancel()
+		}
+		return
+	}
+	fl.Flush()
+}
+
+func (s *webServer) handleConfig(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case "GET":
+		s.mu.Lock()
+		cfg := s.cfg
+		nMsgs := len(s.msgs)
+		ctxTok := contextTokens(s.msgs)
+		busy := s.busy
+		approveAlways := s.approveAlways
+		s.mu.Unlock()
+		w.Header().Set("Cache-Control", "no-store")
+		writeJSON(w, 200, map[string]any{
+			"app":            "cfcode",
+			"model":          cfg.Model,
+			"base_url":       cfg.BaseURL,
+			"auto_approve":   cfg.AutoApprove,
+			"approve_always": approveAlways,
+			"has_key":        cfg.APIKey != "",
+			"version":        Version,
+			"workspace":      workspaceRoot(),
+			"full_access":    cfg.FullAccess,
+			"max_turns":      cfg.MaxTurns,
+			"context_limit":  configContextLimit(cfg),
+			"context":        map[string]any{"tokens": ctxTok, "limit": configContextLimit(cfg), "messages": nMsgs},
+			"busy":           busy,
+		})
+	case "POST":
+		configMu.Lock()
+		defer configMu.Unlock()
+		var body struct {
+			Model        string `json:"model"`
+			BaseURL      string `json:"base_url"`
+			APIKey       string `json:"api_key"`
+			AutoApprove  *bool  `json:"auto_approve"`
+			FullAccess   *bool  `json:"full_access"`
+			MaxTurns     *int   `json:"max_turns"`
+			ContextLimit *int   `json:"context_limit"`
+		}
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&body); err != nil {
+			writeJSON(w, 400, map[string]any{"error": "body JSON tidak valid"})
+			return
+		}
+		if body.MaxTurns != nil && (*body.MaxTurns < minMaxTurns || *body.MaxTurns > maxTurnsLimit) {
+			writeJSON(w, 400, map[string]any{"error": fmt.Sprintf("max_turns harus %d..%d", minMaxTurns, maxTurnsLimit)})
+			return
+		}
+		if body.ContextLimit != nil && (*body.ContextLimit < minContextLimit || *body.ContextLimit > maxContextLimit) {
+			writeJSON(w, 400, map[string]any{"error": fmt.Sprintf("context_limit harus %d..%d", minContextLimit, maxContextLimit)})
+			return
+		}
+		if body.BaseURL != "" {
+			if err := validateBaseURL(body.BaseURL); err != nil {
+				writeJSON(w, 400, map[string]any{"error": err.Error()})
+				return
+			}
+		}
+		body.Model = strings.TrimSpace(body.Model)
+		body.BaseURL = strings.TrimSpace(body.BaseURL)
+		body.APIKey = strings.TrimSpace(body.APIKey)
+		if strings.ContainsAny(body.APIKey, "\r\n\x00") {
+			writeJSON(w, 400, map[string]any{"error": "API key mengandung karakter tidak valid"})
+			return
+		}
+		s.mu.Lock()
+		if body.Model != "" {
+			s.cfg.Model = body.Model
+		}
+		if body.BaseURL != "" {
+			s.cfg.BaseURL = strings.TrimRight(body.BaseURL, "/")
+		}
+		if body.APIKey != "" {
+			s.cfg.APIKey = body.APIKey
+		}
+		if body.AutoApprove != nil {
+			s.cfg.AutoApprove = *body.AutoApprove
+			if !*body.AutoApprove {
+				// Mematikan auto-approve di Pengaturan juga mencabut
+				// "Selalu izinkan" untuk sisa sesi.
+				s.approveAlways = false
+			}
+		}
+		if body.FullAccess != nil {
+			s.cfg.FullAccess = *body.FullAccess
+		}
+		if body.MaxTurns != nil {
+			s.cfg.MaxTurns = *body.MaxTurns
+		}
+		if body.ContextLimit != nil {
+			s.cfg.ContextLimit = *body.ContextLimit
+		}
+		cfg := s.cfg
+		s.mu.Unlock()
+		setFullAccess(cfg.FullAccess)
+		// Simpan berbasis file (bukan hasil overlay env) supaya nilai yang
+		// hanya datang dari env (key/base_url/model) tidak ikut tertulis ke disk.
+		// Field hanya ditulis bila user benar-benar mengirim nilai yang berbeda
+		// dari nilai overlay env.
+		fileCfg, err := loadFileConfig()
+		if err != nil {
+			writeJSON(w, 500, map[string]any{"error": "gagal membaca konfigurasi: " + err.Error()})
+			return
+		}
+		envBase, envModel, envKey, envAuto, envFull := envConfigOverlay()
+		if body.Model != "" && !(envModel != "" && body.Model == envModel) {
+			fileCfg.Model = cfg.Model
+		}
+		if body.BaseURL != "" && !(envBase != "" && strings.TrimRight(strings.TrimSpace(body.BaseURL), "/") == envBase) {
+			fileCfg.BaseURL = cfg.BaseURL
+		}
+		// Bool: hanya lewati bila env benar-benar diset DAN nilai yang dikirim sama
+		// dengan nilai env. Kalau env tidak diset, perubahan ke false harus
+		// tersimpan agar auto_approve/full_access bisa dimatikan dari Web UI.
+		envAutoSet := strings.TrimSpace(os.Getenv("CFCODE_AUTO_APPROVE")) != ""
+		envFullSet := strings.TrimSpace(os.Getenv("CFCODE_FULL_ACCESS")) != ""
+		if body.AutoApprove != nil && !(envAutoSet && *body.AutoApprove == envAuto) {
+			fileCfg.AutoApprove = cfg.AutoApprove
+		}
+		if body.FullAccess != nil && !(envFullSet && *body.FullAccess == envFull) {
+			fileCfg.FullAccess = cfg.FullAccess
+		}
+		if body.MaxTurns != nil {
+			fileCfg.MaxTurns = cfg.MaxTurns
+		}
+		if body.ContextLimit != nil {
+			fileCfg.ContextLimit = cfg.ContextLimit
+		}
+		if body.APIKey != "" && body.APIKey != envKey {
+			fileCfg.APIKey = body.APIKey
+			setActiveSecrets(body.APIKey)
+		}
+		if err := saveConfig(fileCfg); err != nil {
+			writeJSON(w, 500, map[string]any{"error": "gagal menyimpan konfigurasi: " + err.Error()})
+			return
+		}
+		writeJSON(w, 200, map[string]any{"ok": true, "model": cfg.Model})
+	default:
+		writeJSON(w, 405, map[string]any{"error": "metode tidak didukung — gunakan GET/POST"})
+	}
+}
+
+// handleUsage mengembalikan pemakaian & kuota key produksi (portal dashboard).
+func (s *webServer) handleUsage(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeJSON(w, 405, map[string]any{"error": "metode tidak didukung — gunakan GET"})
+		return
+	}
+	s.mu.Lock()
+	cfg := s.cfg
+	s.mu.Unlock()
+	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
+	defer cancel()
+	info := fetchUsage(ctx, cfg, r.URL.Query().Get("fresh") == "1")
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, 200, info)
+}
+
+// handleModels: daftar model dari upstream (GET).
+func (s *webServer) handleModels(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeJSON(w, 405, map[string]any{"error": "metode tidak didukung — gunakan GET"})
+		return
+	}
+	s.mu.Lock()
+	cfg := s.cfg
+	s.mu.Unlock()
+	ids, err := listModels(cfg)
+	if err != nil {
+		writeJSON(w, 502, map[string]any{"error": err.Error(), "models": []string{}})
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, 200, map[string]any{"models": ids, "current": cfg.Model})
+}
+
+// handleAbort membatalkan turn yang sedang berjalan (tombol Stop di Web UI).
+func (s *webServer) handleAbort(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, 405, map[string]any{"error": "metode tidak didukung — gunakan POST"})
+		return
+	}
+	s.mu.Lock()
+	cancel := s.abort
+	running := s.busy
+	s.mu.Unlock()
+	if cancel == nil || !running {
+		writeJSON(w, 200, map[string]any{"ok": true, "running": false})
+		return
+	}
+	cancel()
+	writeJSON(w, 200, map[string]any{"ok": true, "running": true})
+}
+
+func (s *webServer) handleReset(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, 405, map[string]any{"error": "metode tidak didukung — gunakan POST"})
+		return
+	}
+	s.mu.Lock()
+	if s.busy {
+		s.mu.Unlock()
+		writeJSON(w, 409, map[string]any{"error": "masih ada permintaan yang berjalan; tunggu selesai"})
+		return
+	}
+	s.msgs = nil
+	s.sessionName = ""
+	s.approveAlways = false
+	s.terminals = nil
+	s.mu.Unlock()
+	s.pendingM.Lock()
+	for id, p := range s.pending {
+		select {
+		case p.ch <- false:
+		default:
+		}
+		delete(s.pending, id)
+	}
+	s.pendingM.Unlock()
+	writeJSON(w, 200, map[string]any{"ok": true})
+}
+
+func (s *webServer) handleApprove(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, 405, map[string]any{"error": "metode tidak didukung — gunakan POST"})
+		return
+	}
+	var body struct {
+		ID     string `json:"id"`
+		Allow  bool   `json:"allow"`
+		Always bool   `json:"always"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&body); err != nil {
+		writeJSON(w, 400, map[string]any{"error": "body JSON tidak valid"})
+		return
+	}
+	s.pendingM.Lock()
+	p, ok := s.pending[body.ID]
+	if ok {
+		delete(s.pending, body.ID)
+	}
+	s.pendingM.Unlock()
+	if !ok {
+		writeJSON(w, 404, map[string]any{"error": "persetujuan tidak ditemukan / kedaluwarsa"})
+		return
+	}
+	if body.Always && body.Allow {
+		// "Selalu izinkan" hanya untuk sesi berjalan; tidak pernah menulis ke config.
+		p.always = true
+	}
+	select {
+	case p.ch <- body.Allow:
+	default:
+	}
+	writeJSON(w, 200, map[string]any{"ok": true})
+}
+
+func (s *webServer) handleChat(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, 405, map[string]any{"error": "metode tidak didukung — gunakan POST"})
+		return
+	}
+	var body struct {
+		Text     string   `json:"text"`
+		Backends []string `json:"backends"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4<<20)).Decode(&body); err != nil {
+		writeJSON(w, 400, map[string]any{"error": "body JSON tidak valid"})
+		return
+	}
+	text := strings.TrimSpace(body.Text)
+	if text == "" {
+		writeJSON(w, 400, map[string]any{"error": "pesan kosong"})
+		return
+	}
+	known := map[string]bool{}
+	var knownNames []string
+	for _, sp := range backendDefaults() {
+		known[sp.Name] = true
+		knownNames = append(knownNames, sp.Name)
+	}
+	var fan []string
+	seenBackend := map[string]bool{}
+	for _, b := range body.Backends {
+		b = strings.TrimSpace(strings.ToLower(b))
+		if b == "" || b == "cfcode" {
+			continue
+		}
+		if !known[b] {
+			writeJSON(w, 400, map[string]any{"error": "backend tidak dikenal: " + b + " (tersedia: " + strings.Join(knownNames, ", ") + ")"})
+			return
+		}
+		if seenBackend[b] {
+			continue
+		}
+		seenBackend[b] = true
+		fan = append(fan, b)
+	}
+	s.mu.Lock()
+	if s.busy {
+		s.mu.Unlock()
+		writeJSON(w, 409, map[string]any{"error": "masih ada permintaan yang berjalan"})
+		return
+	}
+	s.busy = true
+	cfg := s.cfg
+	if s.approveAlways {
+		cfg.AutoApprove = true
+	}
+	ctx, cancel := context.WithCancel(r.Context())
+	s.abort = cancel
+	s.mu.Unlock()
+	defer func() {
+		s.mu.Lock()
+		s.busy = false
+		s.abort = nil
+		s.mu.Unlock()
+		cancel()
+	}()
+
+	fl, ok := w.(http.Flusher)
+	if !ok {
+		writeJSON(w, 500, map[string]any{"error": "streaming tidak didukung"})
+		return
+	}
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("X-Accel-Buffering", "no")
+	w.WriteHeader(200)
+
+	s.mu.Lock()
+	s.msgs = append(s.msgs, Message{Role: "user", Content: text})
+	// Salin slice: runAgent mengubah msgs (mis. menimpa system prompt di index 0
+	// dan append) di luar s.mu, sehingga GET /api/config yang membaca s.msgs
+	// (contextTokens) bisa race. s.msgs hanya diganti di akhir turn.
+	msgs := make([]Message, len(s.msgs))
+	copy(msgs, s.msgs)
+	s.mu.Unlock()
+
+	approver := func(name string, args map[string]any) (bool, string) {
+		id := randID()
+		p := &pendingApproval{name: name, args: args, ch: make(chan bool, 1)}
+		s.pendingM.Lock()
+		s.pending[id] = p
+		s.pendingM.Unlock()
+		defer func() {
+			s.pendingM.Lock()
+			delete(s.pending, id)
+			s.pendingM.Unlock()
+		}()
+		s.emitSSE(w, fl, "approval", map[string]any{"id": id, "name": name, "args": redactSecrets(describeArgs(name, args))})
+		select {
+		case ok := <-p.ch:
+			if ok {
+				if p.always {
+					return true, "always"
+				}
+				return true, ""
+			}
+			return false, "ditolak pengguna di Web UI"
+		case <-time.After(300 * time.Second):
+			s.emitSSE(w, fl, "approval_expired", map[string]any{"id": id})
+			return false, "waktu persetujuan habis"
+		case <-ctx.Done():
+			return false, "dibatalkan / client disconnect"
+		}
+	}
+
+	// state tool per backend (fan-out menulis dari beberapa goroutine).
+	var toolStateMu sync.Mutex
+	curTool := map[string]string{}
+	curCmd := map[string]string{}
+	backendOf := func(data map[string]any) string {
+		if b, ok := data["backend"].(string); ok {
+			return b
+		}
+		return ""
+	}
+	emit := func(kind string, data map[string]any) {
+		be := backendOf(data)
+		toolStateMu.Lock()
+		switch kind {
+		case "tool_start":
+			if n, ok := data["name"].(string); ok {
+				curTool[be] = n
+			}
+			if a, ok := data["args"].(string); ok {
+				data["args"] = redactSecrets(a)
+			}
+			if d, ok := data["detail"].(string); ok {
+				data["detail"] = redactSecrets(d)
+				if curTool[be] == "run_command" {
+					curCmd[be] = strings.TrimPrefix(data["detail"].(string), "command:\n")
+				}
+			}
+		case "tool_result":
+			if out, ok := data["output"].(string); ok {
+				safe := redactSecrets(out)
+				data["output"] = truncate(safe, 4000)
+				if curTool[be] == "run_command" {
+					s.mu.Lock()
+					s.terminals = append(s.terminals, termEntry{Cmd: curCmd[be], Output: truncate(safe, 8000), At: time.Now().Format(time.RFC3339)})
+					if len(s.terminals) > 30 {
+						s.terminals = s.terminals[len(s.terminals)-30:]
+					}
+					s.mu.Unlock()
+				}
+			}
+		}
+		toolStateMu.Unlock()
+		s.emitSSE(w, fl, kind, data)
+	}
+
+	var stats runStats
+	var err error
+	if len(fan) == 0 {
+		_, stats, err = runAgent(ctx, cfg, &msgs, approver, emit)
+		if stats.AlwaysChosen {
+			s.mu.Lock()
+			if !s.approveAlways {
+				s.approveAlways = true
+			}
+			s.mu.Unlock()
+		}
+	} else {
+		results := fanOut(ctx, cfg, fan, text, emit)
+		stats.Turns = 1
+		answers := fanOutAnswer(results)
+		anyError := false
+		for _, r := range results {
+			if r.Error != "" {
+				anyError = true
+			}
+		}
+		if strings.TrimSpace(answers) != "" || anyError {
+			// Content tetap format lama supaya konteks model nyambung; Subs
+			// dipakai UI/export untuk menggambar ulang blok per backend.
+			msgs = append(msgs, Message{Role: "assistant", Content: externalAnswerMarker + answers, Subs: results})
+		}
+	}
+	s.mu.Lock()
+	s.msgs = msgs
+	s.mu.Unlock()
+	if err != nil {
+		// Simpan sesi parsial: pesan user + output yang sudah ada tidak hilang
+		// dari sidebar walaupun turn ini gagal.
+		s.mu.Lock()
+		curName := s.sessionName
+		s.mu.Unlock()
+		if p, serr := saveSession(curName, msgs); serr == nil {
+			s.mu.Lock()
+			s.sessionName = filepath.Base(p)
+			s.mu.Unlock()
+			s.emitSSE(w, fl, "session", map[string]any{"path": p, "turns": stats.Turns})
+		}
+		if errors.Is(err, context.Canceled) {
+			s.emitSSE(w, fl, "error", map[string]any{"message": "dibatalkan"})
+			return
+		}
+		s.emitSSE(w, fl, "error", map[string]any{"message": err.Error()})
+		return
+	}
+	s.mu.Lock()
+	curName := s.sessionName
+	s.mu.Unlock()
+	if p, err := saveSession(curName, msgs); err == nil {
+		s.mu.Lock()
+		s.sessionName = filepath.Base(p)
+		s.mu.Unlock()
+		s.emitSSE(w, fl, "session", map[string]any{"path": p, "turns": stats.Turns})
+	} else {
+		s.emitSSE(w, fl, "session", map[string]any{"turns": stats.Turns})
+	}
+}
+
+// handleFiles: daftar isi direktori (untuk panel Files di UI).
+func (s *webServer) handleFiles(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeJSON(w, 405, map[string]any{"error": "metode tidak didukung — gunakan GET"})
+		return
+	}
+	rel := r.URL.Query().Get("path")
+	target := rel
+	if target == "" {
+		target = "."
+	}
+	full, err := resolvePath(target)
+	if err != nil {
+		writeJSON(w, 400, map[string]any{"error": err.Error()})
+		return
+	}
+	if !withinRoot(workspaceRoot(), full) && r.URL.Query().Get("confirm") != "1" {
+		writeJSON(w, 403, map[string]any{"error": "di luar workspace; kirim ulang dengan confirm=1 setelah user menyetujui", "outside": true})
+		return
+	}
+	type dirResult struct {
+		entries []os.DirEntry
+		err     error
+	}
+	chDir := make(chan dirResult, 1)
+	go func() {
+		if withinRoot(workspaceRoot(), full) {
+			df, derr := openDirBeneath(workspaceRoot(), full)
+			if derr != nil {
+				chDir <- dirResult{nil, derr}
+				return
+			}
+			entries, rerr := df.ReadDir(-1)
+			_ = df.Close()
+			chDir <- dirResult{entries, rerr}
+			return
+		}
+		e, derr := os.ReadDir(full)
+		chDir <- dirResult{e, derr}
+	}()
+	var entries []os.DirEntry
+	select {
+	case r := <-chDir:
+		if r.err != nil {
+			writeJSON(w, 400, map[string]any{"error": r.err.Error()})
+			return
+		}
+		entries = r.entries
+	case <-time.After(5 * time.Second):
+		writeJSON(w, 504, map[string]any{"error": "direktori terlalu lambat dibaca (timeout 5s)"})
+		return
+	}
+	type item struct {
+		Name string `json:"name"`
+		Dir  bool   `json:"dir"`
+		Size int64  `json:"size"`
+	}
+	out := []item{}
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), ".") {
+			continue
+		}
+		fi, _ := e.Info()
+		var sz int64
+		if fi != nil {
+			sz = fi.Size()
+		}
+		out = append(out, item{Name: e.Name(), Dir: e.IsDir(), Size: sz})
+	}
+	// direktori dulu, lalu nama (O(n log n), batasi sebelum sort)
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Dir != out[j].Dir {
+			return out[i].Dir
+		}
+		return out[i].Name < out[j].Name
+	})
+	if len(out) > 400 {
+		out = out[:400]
+	}
+	root := workspaceRoot()
+	relOut, err := filepath.Rel(root, full)
+	if err != nil || strings.HasPrefix(relOut, "..") {
+		relOut = full
+	}
+	if relOut == "." {
+		relOut = ""
+	}
+	writeJSON(w, 200, map[string]any{"path": relOut, "entries": out})
+}
+
+// handleFile: isi file teks (preview di panel Files).
+func (s *webServer) handleFile(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeJSON(w, 405, map[string]any{"error": "metode tidak didukung — gunakan GET"})
+		return
+	}
+	rel := r.URL.Query().Get("path")
+	full, err := resolvePath(rel)
+	if err != nil {
+		writeJSON(w, 400, map[string]any{"error": err.Error()})
+		return
+	}
+	if !withinRoot(workspaceRoot(), full) && r.URL.Query().Get("confirm") != "1" {
+		writeJSON(w, 403, map[string]any{"error": "di luar workspace; kirim ulang dengan confirm=1 setelah user menyetujui", "outside": true})
+		return
+	}
+	info, err := os.Stat(full)
+	if err != nil {
+		writeJSON(w, 404, map[string]any{"error": err.Error()})
+		return
+	}
+	if info.IsDir() || !info.Mode().IsRegular() {
+		writeJSON(w, 400, map[string]any{"error": "bukan file biasa"})
+		return
+	}
+	if info.Size() > 400<<10 {
+		writeJSON(w, 413, map[string]any{"error": "file terlalu besar untuk pratinjau"})
+		return
+	}
+	b, err := readFileInRootLimit(workspaceRoot(), full, 400<<10)
+	if err != nil {
+		code := 500
+		if strings.Contains(err.Error(), "symlink ditolak") {
+			code = 400
+		}
+		writeJSON(w, code, map[string]any{"error": err.Error()})
+		return
+	}
+	if !utf8.Valid(b) || bytes.IndexByte(b[:min(len(b), 2048)], 0) >= 0 {
+		writeJSON(w, 415, map[string]any{"error": "file biner (bukan teks)"})
+		return
+	}
+	writeJSON(w, 200, map[string]any{"path": rel, "content": string(b)})
+}
+
+func (s *webServer) handleTerminals(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeJSON(w, 405, map[string]any{"error": "metode tidak didukung — gunakan GET"})
+		return
+	}
+	s.mu.Lock()
+	list := append([]termEntry(nil), s.terminals...)
+	s.mu.Unlock()
+	if list == nil {
+		list = []termEntry{}
+	}
+	writeJSON(w, 200, map[string]any{"entries": list})
+}
+
+// fanOut menjalankan prompt yang sama di beberapa backend eksternal secara
+// paralel dan mengalirkan setiap output dengan label. Mengembalikan daftar
+// hasil per backend (urutan mengikuti daftar backends) supaya bisa disimpan
+// di sesi dan digambar ulang di UI.
+func fanOut(ctx context.Context, cfg Config, backends []string, prompt string, emit Emitter) []SubResult {
+	ctx, cancel := context.WithTimeout(ctx, backendTimeout)
+	defer cancel()
+	var wg sync.WaitGroup
+	results := make([]SubResult, len(backends))
+	runOne := func(i int, name string, fn func(context.Context) (string, error)) {
+		emit("sub_start", map[string]any{"name": name, "backend": name})
+		go func() {
+			defer wg.Done()
+			defer func() {
+				if rec := recover(); rec != nil {
+					msg := fmt.Sprintf("panic: %v", rec)
+					emit("sub_end", map[string]any{"name": name, "backend": name, "error": msg})
+					results[i] = SubResult{Name: name, Error: msg}
+				}
+			}()
+			text, err := fn(ctx)
+			final := strings.TrimSpace(text)
+			if err != nil {
+				emit("sub_end", map[string]any{"name": name, "backend": name, "error": err.Error(), "chars": len(text)})
+				results[i] = SubResult{Name: name, Text: final, Error: err.Error(), Chars: len(text)}
+				return
+			}
+			emit("sub_end", map[string]any{"name": name, "backend": name, "chars": len(text)})
+			results[i] = SubResult{Name: name, Text: final, Chars: len(text)}
+		}()
+	}
+	wg.Add(len(backends))
+	for i, name := range backends {
+		n := name
+		runOne(i, n, func(c context.Context) (string, error) {
+			sub := func(kind string, data map[string]any) {
+				data["backend"] = n
+				emit(kind, data)
+			}
+			return runBackend(c, cfg, n, prompt, sub)
+		})
+	}
+	wg.Wait()
+	emit("done", map[string]any{"text": "semua backend selesai", "backends": backends})
+	return results
+}
+
+// externalAnswerMarker = penanda pesan assistant hasil fan-out backend eksternal
+// di dalam Content (dipakai konteks model). UI/export memakai Subs untuk
+// tampilan, jadi penanda ini tidak ditampilkan mentah ke user.
+const externalAnswerMarker = "[hasil backend eksternal]\n"
+
+// fanOutAnswer menyusun teks gabungan jawaban backend eksternal untuk konteks
+// model (format lama yang dikirim ke upstream).
+func fanOutAnswer(results []SubResult) string {
+	var answers strings.Builder
+	for _, r := range results {
+		if strings.TrimSpace(r.Text) != "" {
+			fmt.Fprintf(&answers, "\n## %s\n%s\n", r.Name, strings.TrimSpace(r.Text))
+		}
+	}
+	return answers.String()
+}
+
+func (s *webServer) handleBackends(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeJSON(w, 405, map[string]any{"error": "metode tidak didukung — gunakan GET"})
+		return
+	}
+	writeJSON(w, 200, map[string]any{"backends": detectBackends()})
+}
+
+func (s *webServer) handlePlugins(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeJSON(w, 405, map[string]any{"error": "metode tidak didukung — gunakan GET"})
+		return
+	}
+	list := currentPlugins()
+	type pluginView struct {
+		Name        string `json:"name"`
+		Folder      string `json:"folder"`
+		Version     string `json:"version"`
+		Description string `json:"description"`
+		Author      string `json:"author"`
+		Enabled     bool   `json:"enabled"`
+		Error       string `json:"error,omitempty"`
+		Skills      int    `json:"skills"`
+		Commands    int    `json:"commands"`
+		Tools       int    `json:"tools"`
+	}
+	out := []pluginView{}
+	for _, p := range list {
+		out = append(out, pluginView{
+			Name: p.Manifest.Name, Folder: filepath.Base(p.Dir), Version: p.Manifest.Version, Description: p.Manifest.Description,
+			Author: p.Manifest.Author, Enabled: p.Enabled, Error: p.Error,
+			Skills: len(p.Manifest.Skills), Commands: len(p.Manifest.Commands), Tools: len(p.Manifest.Tools),
+		})
+	}
+	dir, _ := pluginsDir()
+	cmds := map[string]any{}
+	for name, c := range pluginCommands() {
+		cmds[name] = map[string]any{"description": c.Description, "prompt": c.Prompt}
+	}
+	writeJSON(w, 200, map[string]any{"plugins": out, "dir": dir, "commands": pluginCommandNames(), "commandMap": cmds})
+}
+
+func pluginCommandNames() []string {
+	var names []string
+	for name := range pluginCommands() {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	return names
+}
+
+func (s *webServer) handlePluginToggle(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, 405, map[string]any{"error": "metode tidak didukung — gunakan POST"})
+		return
+	}
+	var body struct {
+		Name    string `json:"name"`
+		Enabled bool   `json:"enabled"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&body); err != nil {
+		writeJSON(w, 400, map[string]any{"error": "body JSON tidak valid"})
+		return
+	}
+	if err := setPluginEnabled(body.Name, body.Enabled); err != nil {
+		writeJSON(w, 400, map[string]any{"error": err.Error()})
+		return
+	}
+	writeJSON(w, 200, map[string]any{"ok": true})
+}
+
+// handlePluginScaffold membuat folder plugin contoh (menu "Buat plugin Anda").
+// Body opsional { "name": "nama-plugin" } untuk memberi nama; default my-plugin.
+func (s *webServer) handlePluginScaffold(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, 405, map[string]any{"error": "metode tidak didukung — gunakan POST"})
+		return
+	}
+	var body struct {
+		Name string `json:"name"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&body); err != nil && err.Error() != "EOF" {
+		writeJSON(w, 400, map[string]any{"error": "body JSON tidak valid"})
+		return
+	}
+	name, dir, err := scaffoldPlugin(body.Name)
+	if err != nil {
+		writeJSON(w, 500, map[string]any{"error": err.Error()})
+		return
+	}
+	writeJSON(w, 200, map[string]any{"ok": true, "name": name, "dir": dir})
+}
+
+// handleSessions mengembalikan daftar sesi tersimpan (tanpa isi lengkap).
+func (s *webServer) handleSessions(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeJSON(w, 405, map[string]any{"error": "metode tidak didukung — gunakan GET"})
+		return
+	}
+	dir, err := sessionDir()
+	if err != nil {
+		writeJSON(w, 200, map[string]any{"sessions": []any{}})
+		return
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		writeJSON(w, 200, map[string]any{"sessions": []any{}})
+		return
+	}
+	// Signature murah (nama|ukuran|mtime) untuk semua file sesi + .titles.json.
+	// Kalau sama dengan cache terakhir, keluarkan JSON tersimpan tanpa decode ulang.
+	var sigB strings.Builder
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasPrefix(e.Name(), "session-") || !strings.HasSuffix(e.Name(), ".json") {
+			continue
+		}
+		if fi, ierr := e.Info(); ierr == nil {
+			fmt.Fprintf(&sigB, "%s|%d|%d;", e.Name(), fi.Size(), fi.ModTime().UnixNano())
+		}
+	}
+	if tp, terr := sessionTitlesPath(); terr == nil {
+		if fi, serr := os.Stat(tp); serr == nil {
+			fmt.Fprintf(&sigB, "t|%d|%d", fi.ModTime().UnixNano(), fi.Size())
+		}
+	}
+	sig := sigB.String()
+	s.sessMu.Lock()
+	if s.sessSig == sig && s.sessCache != nil {
+		cached := s.sessCache
+		s.sessMu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Cache-Control", "no-store")
+		_, _ = w.Write(cached)
+		return
+	}
+	s.sessMu.Unlock()
+	type sessInfo struct {
+		Name    string `json:"name"`
+		Title   string `json:"title"`
+		Updated string `json:"updated"`
+		Turns   int    `json:"turns"`
+	}
+	titles := loadSessionTitles()
+	list := []sessInfo{}
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasPrefix(e.Name(), "session-") || !strings.HasSuffix(e.Name(), ".json") {
+			continue
+		}
+		full := filepath.Join(dir, e.Name())
+		info, err := os.Lstat(full)
+		if err != nil || !info.Mode().IsRegular() || info.Size() > 32<<20 {
+			continue
+		}
+		// Decode bertahap (maks 2 MB): judul + jumlah turn cukup dari awal file,
+		// tidak perlu memuat sesi 32 MB penuh ke memori untuk tiap polling.
+		f, ferr := os.Open(full)
+		if ferr != nil {
+			continue
+		}
+		dec := json.NewDecoder(io.LimitReader(f, 2<<20))
+		if _, terr := dec.Token(); terr != nil {
+			_ = f.Close()
+			continue
+		}
+		title := "(tanpa judul)"
+		turns := 0
+		for dec.More() {
+			var m Message
+			if derr := dec.Decode(&m); derr != nil {
+				break
+			}
+			if m.Role == "user" && title == "(tanpa judul)" {
+				if t := sessionTitleFrom(m.Content); t != "" {
+					title = t
+				}
+			}
+			if m.Role == "assistant" {
+				turns++
+			}
+		}
+		_ = f.Close()
+		updated := ""
+		if fi, err := e.Info(); err == nil {
+			updated = fi.ModTime().Format(time.RFC3339)
+		}
+		if custom := titles[e.Name()]; custom != "" {
+			title = custom
+		}
+		list = append(list, sessInfo{Name: e.Name(), Title: title, Updated: updated, Turns: turns})
+	}
+	// terbaru dulu (mtime dari nama file session-<ts>-<rand>, fallback nama)
+	sort.Slice(list, func(i, j int) bool {
+		if list[i].Updated != list[j].Updated {
+			return list[i].Updated > list[j].Updated
+		}
+		return list[i].Name > list[j].Name
+	})
+	if len(list) > 100 {
+		list = list[:100]
+	}
+	payload, _ := json.Marshal(map[string]any{"sessions": list})
+	s.sessMu.Lock()
+	s.sessSig = sig
+	s.sessCache = payload
+	s.sessMu.Unlock()
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	_, _ = w.Write(payload)
+}
+
+// handleSessionDelete menghapus satu file sesi dari ~/.cfcode/sessions.
+func (s *webServer) handleSessionDelete(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, 405, map[string]any{"error": "metode tidak didukung — gunakan POST"})
+		return
+	}
+	var body struct {
+		Name string `json:"name"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&body); err != nil {
+		writeJSON(w, 400, map[string]any{"error": "body JSON tidak valid"})
+		return
+	}
+	name, ok := validSessionName(body.Name)
+	if !ok {
+		writeJSON(w, 400, map[string]any{"error": "nama sesi tidak valid"})
+		return
+	}
+	dir, err := sessionDir()
+	if err != nil {
+		writeJSON(w, 500, map[string]any{"error": err.Error()})
+		return
+	}
+	full := filepath.Join(dir, name)
+	info, err := os.Lstat(full)
+	if err != nil || !info.Mode().IsRegular() {
+		writeJSON(w, 404, map[string]any{"error": "sesi tidak ditemukan"})
+		return
+	}
+	s.mu.Lock()
+	if s.busy {
+		s.mu.Unlock()
+		writeJSON(w, 409, map[string]any{"error": "masih ada permintaan yang berjalan"})
+		return
+	}
+	if err := os.Remove(full); err != nil {
+		s.mu.Unlock()
+		writeJSON(w, 500, map[string]any{"error": err.Error()})
+		return
+	}
+	if s.sessionName == name {
+		s.sessionName = ""
+		s.msgs = nil
+	}
+	s.mu.Unlock()
+	// Buang judul kustom di .titles.json supaya tidak menumpuk entri yatim.
+	titleMu.Lock()
+	if titles := loadSessionTitles(); titles != nil {
+		if _, ok := titles[name]; ok {
+			delete(titles, name)
+			_ = saveSessionTitles(titles)
+		}
+	}
+	titleMu.Unlock()
+	writeJSON(w, 200, map[string]any{"ok": true, "deleted": name})
+}
+
+// sessionTitlesPath = file peta nama sesi → judul kustom (rename).
+func sessionTitlesPath() (string, error) {
+	dir, err := sessionDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(dir, ".titles.json"), nil
+}
+
+func loadSessionTitles() map[string]string {
+	p, err := sessionTitlesPath()
+	if err != nil {
+		return nil
+	}
+	b, err := os.ReadFile(p)
+	if err != nil {
+		return nil
+	}
+	m := map[string]string{}
+	_ = json.Unmarshal(b, &m)
+	return m
+}
+
+func saveSessionTitles(m map[string]string) error {
+	p, err := sessionTitlesPath()
+	if err != nil {
+		return err
+	}
+	b, err := json.MarshalIndent(m, "", "  ")
+	if err != nil {
+		return err
+	}
+	if err := atomicWrite(p, append(b, '\n')); err != nil {
+		return err
+	}
+	return os.Chmod(p, 0o600)
+}
+
+// validSessionName memastikan nama file sesi aman (tidak path traversal,
+// tidak bisa menyisipkan header/karakter kontrol lewat nama file).
+func validSessionName(raw string) (string, bool) {
+	name := filepath.Base(raw)
+	if !strings.HasPrefix(name, "session-") || !strings.HasSuffix(name, ".json") || name != raw {
+		return "", false
+	}
+	for _, r := range name {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9':
+		case r == '-' || r == '_' || r == '.':
+		default:
+			return "", false
+		}
+	}
+	return name, true
+}
+
+// handleSessionRename mengubah judul tampilan satu sesi (disimpan di .titles.json).
+func (s *webServer) handleSessionRename(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, 405, map[string]any{"error": "metode tidak didukung — gunakan POST"})
+		return
+	}
+	var body struct {
+		Name  string `json:"name"`
+		Title string `json:"title"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&body); err != nil {
+		writeJSON(w, 400, map[string]any{"error": "body JSON tidak valid"})
+		return
+	}
+	name, ok := validSessionName(body.Name)
+	if !ok {
+		writeJSON(w, 400, map[string]any{"error": "nama sesi tidak valid"})
+		return
+	}
+	title := strings.TrimSpace(body.Title)
+	if rs := []rune(title); len(rs) > 80 {
+		title = string(rs[:80])
+	}
+	dir, err := sessionDir()
+	if err != nil {
+		writeJSON(w, 500, map[string]any{"error": err.Error()})
+		return
+	}
+	info, err := os.Lstat(filepath.Join(dir, name))
+	if err != nil || !info.Mode().IsRegular() {
+		writeJSON(w, 404, map[string]any{"error": "sesi tidak ditemukan"})
+		return
+	}
+	titleMu.Lock()
+	titles := loadSessionTitles()
+	if titles == nil {
+		titles = map[string]string{}
+	}
+	if title == "" {
+		delete(titles, name)
+	} else {
+		titles[name] = title
+	}
+	err = saveSessionTitles(titles)
+	titleMu.Unlock()
+	if err != nil {
+		writeJSON(w, 500, map[string]any{"error": err.Error()})
+		return
+	}
+	writeJSON(w, 200, map[string]any{"ok": true, "name": name, "title": title})
+}
+
+// handleSessionExport mengunduh satu sesi sebagai Markdown.
+func (s *webServer) handleSessionExport(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeJSON(w, 405, map[string]any{"error": "metode tidak didukung — gunakan GET"})
+		return
+	}
+	name, ok := validSessionName(r.URL.Query().Get("name"))
+	if !ok {
+		writeJSON(w, 400, map[string]any{"error": "nama sesi tidak valid"})
+		return
+	}
+	dir, err := sessionDir()
+	if err != nil {
+		writeJSON(w, 500, map[string]any{"error": err.Error()})
+		return
+	}
+	full := filepath.Join(dir, name)
+	info, err := os.Lstat(full)
+	if err != nil || !info.Mode().IsRegular() || info.Size() > 32<<20 {
+		writeJSON(w, 404, map[string]any{"error": "sesi tidak ditemukan"})
+		return
+	}
+	b, err := os.ReadFile(full)
+	if err != nil {
+		writeJSON(w, 500, map[string]any{"error": err.Error()})
+		return
+	}
+	var msgs []Message
+	if err := json.Unmarshal(b, &msgs); err != nil {
+		writeJSON(w, 400, map[string]any{"error": "file sesi rusak"})
+		return
+	}
+	var sb strings.Builder
+	title := loadSessionTitles()[name]
+	if title == "" {
+		for _, m := range msgs {
+			if m.Role == "user" && strings.TrimSpace(m.Content) != "" {
+				if t := sessionTitleFrom(m.Content); t != "" {
+					title = t
+					break
+				}
+			}
+		}
+	}
+	if title == "" {
+		title = name
+	}
+	fmt.Fprintf(&sb, "# %s\n\n", title)
+	for _, m := range msgs {
+		switch m.Role {
+		case "user":
+			fmt.Fprintf(&sb, "## User\n\n%s\n\n", m.Content)
+		case "assistant":
+			if len(m.Subs) > 0 {
+				// Fan-out backend eksternal: tulis per backend, tanpa penanda mentah.
+				for _, sr := range m.Subs {
+					fmt.Fprintf(&sb, "## %s\n\n", sr.Name)
+					if strings.TrimSpace(sr.Text) != "" {
+						fmt.Fprintf(&sb, "%s\n\n", sr.Text)
+					}
+					if sr.Error != "" {
+						fmt.Fprintf(&sb, "_gagal: %s_\n\n", sr.Error)
+					}
+				}
+				continue
+			}
+			if strings.TrimSpace(m.Content) != "" {
+				fmt.Fprintf(&sb, "## cfcode\n\n%s\n\n", m.Content)
+			}
+			for _, tc := range m.ToolCalls {
+				fmt.Fprintf(&sb, "- tool `%s`: `%s`\n", tc.Function.Name, strings.ReplaceAll(strings.ReplaceAll(tc.Function.Arguments, "\n", " "), "`", "'"))
+			}
+			if len(m.ToolCalls) > 0 {
+				sb.WriteString("\n")
+			}
+		}
+	}
+	w.Header().Set("Content-Type", "text/markdown; charset=utf-8")
+	safeName := strings.TrimSuffix(name, ".json") + ".md"
+	safeName = strings.Map(func(r rune) rune {
+		if r == '"' || r == '\\' || r < 0x20 || r == 0x7f {
+			return '_'
+		}
+		return r
+	}, safeName)
+	w.Header().Set("Content-Disposition", `attachment; filename="`+safeName+`"`)
+	_, _ = w.Write([]byte(sb.String()))
+}
+
+// handleSessionLoad memuat satu sesi ke percakapan aktif (bisa dilanjutkan).
+func (s *webServer) handleSessionLoad(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, 405, map[string]any{"error": "metode tidak didukung — gunakan POST"})
+		return
+	}
+	var body struct {
+		Name string `json:"name"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&body); err != nil {
+		writeJSON(w, 400, map[string]any{"error": "body JSON tidak valid"})
+		return
+	}
+	name, ok := validSessionName(body.Name)
+	if !ok {
+		writeJSON(w, 400, map[string]any{"error": "nama sesi tidak valid"})
+		return
+	}
+	dir, err := sessionDir()
+	if err != nil {
+		writeJSON(w, 500, map[string]any{"error": err.Error()})
+		return
+	}
+	full := filepath.Join(dir, name)
+	info, err := os.Lstat(full)
+	if err != nil || !info.Mode().IsRegular() || info.Size() > 32<<20 {
+		writeJSON(w, 400, map[string]any{"error": "sesi tidak valid"})
+		return
+	}
+	b, err := os.ReadFile(full)
+	if err != nil {
+		writeJSON(w, 404, map[string]any{"error": "sesi tidak ditemukan"})
+		return
+	}
+	var msgs []Message
+	if err := json.Unmarshal(b, &msgs); err != nil {
+		writeJSON(w, 400, map[string]any{"error": "file sesi rusak"})
+		return
+	}
+	s.mu.Lock()
+	if s.busy {
+		s.mu.Unlock()
+		writeJSON(w, 409, map[string]any{"error": "masih ada permintaan yang berjalan"})
+		return
+	}
+	s.msgs = msgs
+	s.sessionName = name
+	s.approveAlways = false
+	s.terminals = nil
+	s.mu.Unlock()
+	type toolView struct {
+		Name string `json:"name"`
+		Args string `json:"args"`
+	}
+	type msgView struct {
+		Role  string      `json:"role"`
+		Text  string      `json:"text"`
+		Tools []toolView  `json:"tools,omitempty"`
+		Subs  []SubResult `json:"subs,omitempty"`
+	}
+	view := []msgView{}
+	for _, m := range msgs {
+		switch m.Role {
+		case "user":
+			view = append(view, msgView{Role: "user", Text: m.Content})
+		case "assistant":
+			v := msgView{Role: "assistant", Text: m.Content, Subs: m.Subs}
+			for _, tc := range m.ToolCalls {
+				args, _ := parseArgs(tc.Function.Arguments)
+				v.Tools = append(v.Tools, toolView{Name: tc.Function.Name, Args: describeArgs(tc.Function.Name, args)})
+			}
+			view = append(view, v)
+		}
+	}
+	writeJSON(w, 200, map[string]any{"ok": true, "name": name, "messages": view})
+}
+
+func isLoopbackHostport(addr string) bool {
+	h, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return false
+	}
+	if h == "" || h == "0.0.0.0" || h == "::" {
+		return false
+	}
+	if h == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(h)
+	return ip != nil && ip.IsLoopback()
+}
+
+func allowedHostsFor(addr string) []string {
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return nil
+	}
+	hosts := []string{
+		"127.0.0.1:" + port,
+		"localhost:" + port,
+		"[::1]:" + port,
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		hosts = append(hosts, net.JoinHostPort(host, port))
+	}
+	if os.Getenv("CFCODE_ALLOW_REMOTE") == "1" {
+		// Mode remote: izinkan semua alamat lokal mesin ini (Host header dari browser).
+		if ifaces, err := net.InterfaceAddrs(); err == nil {
+			for _, a := range ifaces {
+				if ipnet, ok := a.(*net.IPNet); ok && ipnet.IP.To4() != nil {
+					hosts = append(hosts, net.JoinHostPort(ipnet.IP.String(), port))
+				}
+			}
+		}
+	}
+	return hosts
+}
+
+func (s *webServer) securityMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("X-Frame-Options", "DENY")
+		w.Header().Set("Referrer-Policy", "no-referrer")
+		w.Header().Set("Content-Security-Policy",
+			"default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
+
+		host := strings.ToLower(r.Host)
+		if !s.allowedHosts[host] {
+			writeJSON(w, 403, map[string]any{"error": "host tidak diizinkan"})
+			return
+		}
+		if origin := r.Header.Get("Origin"); origin != "" {
+			allowedOrigin := false
+			for h := range s.allowedHosts {
+				if strings.EqualFold(origin, "http://"+h) {
+					allowedOrigin = true
+					break
+				}
+			}
+			if !allowedOrigin {
+				writeJSON(w, 403, map[string]any{"error": "origin tidak diizinkan"})
+				return
+			}
+		}
+		if site := r.Header.Get("Sec-Fetch-Site"); site != "" && site != "same-origin" && site != "none" {
+			writeJSON(w, 403, map[string]any{"error": "cross-site request ditolak"})
+			return
+		}
+
+		if strings.HasPrefix(r.URL.Path, "/api/") {
+			token := r.Header.Get("X-Cfcode-Token")
+			if token == "" {
+				if c, err := r.Cookie("cfcode_token"); err == nil {
+					token = c.Value
+				}
+			}
+			if q := r.URL.Query().Get("t"); q != "" && tokenEqual(q, s.token) {
+				token = s.token
+				http.SetCookie(w, sessionCookie(s.token))
+			}
+			if !tokenEqual(token, s.token) {
+				writeJSON(w, 401, map[string]any{"error": "token sesi tidak valid — buka URL lengkap dari terminal"})
+				return
+			}
+			if r.Method != http.MethodGet && r.Method != http.MethodHead {
+				ct := strings.ToLower(r.Header.Get("Content-Type"))
+				if !strings.HasPrefix(ct, "application/json") {
+					writeJSON(w, 415, map[string]any{"error": "Content-Type harus application/json"})
+					return
+				}
+			}
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+var (
+	indexOnce sync.Once
+	indexPage []byte
+	assetVer  string
+)
+
+// indexHTML mengembalikan index.html dengan query versi pada /app.js dan
+// /style.css. Tujuan: saat pengguna memperbarui aplikasi, service worker lama
+// (cache-first) tidak bisa mencampur HTML baru dengan JS/CSS lama — URL aset
+// berubah begitu isi aset berubah.
+func indexHTML() ([]byte, string) {
+	indexOnce.Do(func() {
+		raw, _ := webAssets.ReadFile("webui/index.html")
+		appJS, _ := webAssets.ReadFile("webui/app.js")
+		css, _ := webAssets.ReadFile("webui/style.css")
+		h := sha256.New()
+		h.Write(appJS)
+		h.Write(css)
+		assetVer = hex.EncodeToString(h.Sum(nil))[:10]
+		s := string(raw)
+		s = strings.ReplaceAll(s, `href="/style.css"`, `href="/style.css?v=`+assetVer+`"`)
+		s = strings.ReplaceAll(s, `src="/app.js"`, `src="/app.js?v=`+assetVer+`"`)
+		indexPage = []byte(s)
+	})
+	return indexPage, assetVer
+}
+
+// webURL membentuk URL lengkap dengan token sesi untuk dibuka user/jendela app.
+func webURL(addr string) string {
+	return "http://" + addr + "/?t=" + ensureWebToken()
+}
+
+func serveWeb(cfg Config, addr string) error {
+	if !isLoopbackHostport(addr) {
+		if os.Getenv("CFCODE_ALLOW_REMOTE") != "1" {
+			return fmt.Errorf("menolak bind ke %s: cfcode web hanya untuk loopback (127.0.0.1). Set CFCODE_ALLOW_REMOTE=1 bila benar-benar diperlukan", addr)
+		}
+		fmt.Fprintln(os.Stderr, "PERINGATAN: bind non-loopback diizinkan lewat CFCODE_ALLOW_REMOTE=1 — server tidak memakai TLS, jangan dibuka ke jaringan publik")
+	}
+	setFullAccess(cfg.FullAccess)
+	// Listen dulu supaya `--port 0` (port acak dari OS) ketahuan nomor port aslinya;
+	// Host allowlist & URL yang dicetak harus memakai port aktual.
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		return err
+	}
+	addr = ln.Addr().String()
+	hosts := allowedHostsFor(addr)
+	s := newWebServer(cfg, hosts)
+	s.startAutomationScheduler()
+	s.startConnectorSupervisor()
+	mux := http.NewServeMux()
+	sub, err := fs.Sub(webAssets, "webui")
+	if err != nil {
+		_ = ln.Close()
+		return err
+	}
+	fileServer := http.FileServer(http.FS(sub))
+	mux.HandleFunc("/api/config", s.handleConfig)
+	mux.HandleFunc("/api/models", s.handleModels)
+	mux.HandleFunc("/api/usage", s.handleUsage)
+	mux.HandleFunc("/api/chat", s.handleChat)
+	mux.HandleFunc("/api/reset", s.handleReset)
+	mux.HandleFunc("/api/abort", s.handleAbort)
+	mux.HandleFunc("/api/sessions/delete", s.handleSessionDelete)
+	mux.HandleFunc("/api/sessions/rename", s.handleSessionRename)
+	mux.HandleFunc("/api/sessions/export", s.handleSessionExport)
+	mux.HandleFunc("/api/approve", s.handleApprove)
+	mux.HandleFunc("/api/sessions", s.handleSessions)
+	mux.HandleFunc("/api/sessions/load", s.handleSessionLoad)
+	mux.HandleFunc("/api/files", s.handleFiles)
+	mux.HandleFunc("/api/file", s.handleFile)
+	mux.HandleFunc("/api/terminals", s.handleTerminals)
+	mux.HandleFunc("/api/backends", s.handleBackends)
+	mux.HandleFunc("/api/connectors", s.handleConnectors)
+	mux.HandleFunc("/api/plugins", s.handlePlugins)
+	mux.HandleFunc("/api/plugins/toggle", s.handlePluginToggle)
+	mux.HandleFunc("/api/plugins/scaffold", s.handlePluginScaffold)
+	mux.HandleFunc("/api/automations", s.handleAutomations)
+	mux.HandleFunc("/api/automations/update", s.handleAutomationUpdate)
+	mux.HandleFunc("/api/automations/delete", s.handleAutomationDelete)
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/" || r.URL.Path == "/index.html" {
+			ok := false
+			if q := r.URL.Query().Get("t"); q != "" && tokenEqual(q, s.token) {
+				http.SetCookie(w, sessionCookie(s.token))
+				ok = true
+			} else if consumeOnceNonce(r.URL.Query().Get("n")) {
+				http.SetCookie(w, sessionCookie(s.token))
+				ok = true
+			}
+			if c, err := r.Cookie("cfcode_token"); err == nil && tokenEqual(c.Value, s.token) {
+				ok = true
+			}
+			if !ok {
+				http.Error(w, "Buka URL lengkap dari terminal (mengandung ?t=token sesi).", http.StatusForbidden)
+				return
+			}
+			page, _ := indexHTML()
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.Header().Set("Cache-Control", "no-cache")
+			_, _ = w.Write(page)
+			return
+		}
+		fileServer.ServeHTTP(w, r)
+	})
+	srv := &http.Server{
+		Addr:              addr,
+		Handler:           s.securityMiddleware(mux),
+		ReadHeaderTimeout: 5 * time.Second,
+		IdleTimeout:       60 * time.Second,
+	}
+	fmt.Printf("%s %s\n", bold(cyan("cfcode web")), Version)
+	if os.Getenv("CFCODE_DESKTOP") != "1" {
+		fmt.Printf("buka: %s\n", cyan(webURL(addr)))
+	} else {
+		fmt.Printf("buka: %s\n", cyan("http://"+addr+"/"))
+	}
+	fmt.Printf("%s\n", dim(fmt.Sprintf("model: %s  base: %s  (Ctrl+C untuk berhenti)", cfg.Model, cfg.BaseURL)))
+	return srv.Serve(ln)
+}
