@@ -65,7 +65,7 @@ curl -fsSL https://raw.githubusercontent.com/cfrouter/cfcode/main/install.sh | s
 irm https://raw.githubusercontent.com/cfrouter/cfcode/main/install.ps1 | iex
 ```
 
-Pin versi: `CFCODE_VERSION=v0.2.0 curl … | sh`. Setiap rilis harus menyertakan `SHA256SUMS` dan tanda tangan Ed25519 `SHA256SUMS.sig` (workflow rilis gagal jika `RELEASE_SIGNING_KEY` tidak tersedia). Installer CLI selalu mencocokkan hash; tanda tangan diperiksa bila `SHA256SUMS.sig` tersedia dan `openssl` terpasang. Jalur updater manual Electron menolak lanjut jika manifest/checksum/signature hilang atau tanda tangan tidak valid.
+Pin versi: `curl -fsSL https://raw.githubusercontent.com/cfrouter/cfcode/main/install.sh | CFCODE_VERSION=v0.2.0 sh`. Setiap rilis harus menyertakan `SHA256SUMS` dan tanda tangan Ed25519 `SHA256SUMS.sig` (workflow rilis gagal jika `RELEASE_SIGNING_KEY` tidak tersedia). Installer CLI selalu mencocokkan hash; tanda tangan diperiksa bila `SHA256SUMS.sig` tersedia dan `openssl` terpasang. Jalur updater manual Electron menolak lanjut jika manifest/checksum/signature hilang atau tanda tangan tidak valid.
 
 ### Android (Termux) — tanpa root
 
@@ -75,7 +75,7 @@ Unduh binary `cfcode-android-arm64` dari halaman [Releases](https://github.com/c
 pkg install curl resolv-conf
 curl -fsSL -o cfcode https://github.com/cfrouter/cfcode/releases/latest/download/cfcode-android-arm64
 curl -fsSL -o SHA256SUMS https://github.com/cfrouter/cfcode/releases/latest/download/SHA256SUMS
-grep ' cfcode-android-arm64$' SHA256SUMS | sha256sum -c -
+grep ' cfcode-android-arm64$' SHA256SUMS | sed 's#  cfcode-android-arm64$#  cfcode#' | sha256sum -c -
 chmod +x cfcode && mv cfcode "$PREFIX/bin/cfcode"
 
 cfcode setup        # simpan API key CFrouter

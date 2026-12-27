@@ -84,8 +84,11 @@ func loadFileConfig() (Config, error) {
 	if err := json.Unmarshal(b, &cfg); err != nil {
 		// Selamatkan file rusak agar user tidak kehilangan key permanen, lalu
 		// lanjut dengan default supaya `setup`/`config` tetap bisa dipakai.
+		// Amankan file asli sebelum mengembalikan kontrol: ia mungkin berisi key.
+		_ = os.Chmod(p, 0o600)
 		backup := p + ".bak"
 		_ = os.WriteFile(backup, b, 0o600)
+		_ = os.Chmod(backup, 0o600)
 		fmt.Fprintf(os.Stderr, "peringatan: config %s rusak (%v); disalin ke %s dan memakai default\n", p, err, backup)
 		return defaultConfig(), nil
 	}
