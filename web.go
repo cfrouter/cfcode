@@ -464,6 +464,39 @@ func (s *webServer) handleReset(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"ok": true})
 }
 
+// handleCompact meringkas riwayat percakapan yang sekarang (sama seperti
+// /compact di REPL) saat tidak ada turn berjalan.
+func (s *webServer) handleCompact(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, 405, map[string]any{"error": "metode tidak didukung — gunakan POST"})
+		return
+	}
+	s.mu.Lock()
+	if s.busy {
+		s.mu.Unlock()
+		writeJSON(w, 409, map[string]any{"error": "masih ada permintaan yang berjalan; tunggu selesai"})
+		return
+	}
+	before := len(s.msgs)
+	beforeTok := contextTokens(s.msgs)
+	out, ok := compactMessages(s.msgs, 8)
+	if ok {
+		s.msgs = out
+	}
+	after := len(s.msgs)
+	afterTok := contextTokens(s.msgs)
+	limit := configContextLimit(s.cfg)
+	s.mu.Unlock()
+	writeJSON(w, 200, map[string]any{
+		"compacted":     ok,
+		"before":        before,
+		"messages":      after,
+		"tokens_before": beforeTok,
+		"tokens":        afterTok,
+		"limit":         limit,
+	})
+}
+
 func (s *webServer) handleApprove(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeJSON(w, 405, map[string]any{"error": "metode tidak didukung — gunakan POST"})
@@ -592,7 +625,11 @@ func (s *webServer) handleChat(w http.ResponseWriter, r *http.Request) {
 			delete(s.pending, id)
 			s.pendingM.Unlock()
 		}()
-		s.emitSSE(w, fl, "approval", map[string]any{"id": id, "name": name, "args": redactSecrets(describeArgs(name, args))})
+		evApproval := map[string]any{"id": id, "name": name, "args": redactSecrets(describeArgs(name, args))}
+		if d := approvalDiff(name, args); d != "" {
+			evApproval["diff"] = redactSecrets(d)
+		}
+		s.emitSSE(w, fl, "approval", evApproval)
 		select {
 		case ok := <-p.ch:
 			if ok {
@@ -1763,6 +1800,7 @@ func serveWeb(cfg Config, addr string) error {
 	})
 	mux.HandleFunc("/api/reset", s.handleReset)
 	mux.HandleFunc("/api/abort", s.handleAbort)
+	mux.HandleFunc("/api/compact", s.handleCompact)
 	mux.HandleFunc("/api/sessions/delete", s.handleSessionDelete)
 	mux.HandleFunc("/api/sessions/rename", s.handleSessionRename)
 	mux.HandleFunc("/api/sessions/export", s.handleSessionExport)

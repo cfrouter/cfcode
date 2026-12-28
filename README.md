@@ -34,6 +34,8 @@
 
 Di dalam aplikasi: masukkan API key CFrouter (`sk-...`) di **Pengaturan**; daftar model diambil otomatis dari `base_url`.
 
+**Tray & background**: menutup jendela (✕) menyembunyikan aplikasi ke tray — server lokal, connector Telegram/Discord, dan tugas otomatis tetap berjalan. Menu tray: **Buka cfcode**, **Jendela baru**, **Jalankan saat login** (autostart), **Tutup jendela ke tray** (bisa dimatikan), **Periksa pembaruan…**, **Keluar** (benar-benar berhenti). Notifikasi desktop muncul saat tugas selesai atau butuh persetujuan ketika jendela tidak fokus.
+
 **Profil & pemakaian**: tombol **Profil** di sidebar (atau menu `cfcode → Profil & pemakaian`) menampilkan key termask, bar kuota (terpakai/total, %, sisa, reset), pemakaian hari ini & 7 hari, serta model teratas. Data diambil dari API portal produksi `https://cfrouter.com/usage/api/all` memakai API key produksi (key `.fun`/non-produksi akan menampilkan "tidak tersedia").
 
 **Desktop**: ukuran/posisi jendela diingat, menu **Tentang cfcode**, buka folder workspace dari modal Profil, argumen folder (`cfcode-desktop /path/kerja`), log main process di `userData/cfcode-main.log`, dan pembaruan ditanya dulu sebelum diunduh. Modal Profil juga menyediakan diagnostik (versi app/server, workspace, status server, lokasi log), salin laporan, dan restart server lokal dengan konfirmasi. Bila server lokal berhenti mendadak, aplikasi menampilkan status dan mencoba recovery otomatis. **2 sesi**: menu `cfcode → Jendela baru (sesi baru)` (Ctrl+Shift+N) membuka jendela kedua dengan server & percakapan terpisah (maksimal 2); meluncurkan aplikasi lagi saat sudah terbuka juga membuka sesi baru.
@@ -117,6 +119,10 @@ cfcode models [filter]             # daftar model
 
 Perintah REPL: `/help`, `/new`, `/model [id]`, `/models [filter]`, `/approve [on|off]`, `/compact`, `/context`, `/session`, `/exit`.
 
+Perintah Web UI (ketik di komposer): `/help`, `/new`, `/compact` (ringkas riwayat sekarang), `/context`, `/export` (unduh sesi `.md`), `/model <id>`, `/prompt` (daftar prompt tersimpan), `/prompt <nama>` (muat ke input), `/simpan <nama> <isi>` (simpan prompt di perangkat), plus perintah dari plugin.
+
+**Aturan proyek**: taruh `AGENTS.md` (standar industri) atau `CFCODE.md` di root workspace — isinya otomatis masuk ke system prompt tiap turn (maks 16 KB per file, file biner/terlalu besar dilewati). Contoh isi: perintah build/test, gaya kode, hal yang dilarang.
+
 Env: `CFROUTER_API_KEY`, `CFROUTER_BASE_URL`, `CFCODE_MODEL`, `CFCODE_AUTO_APPROVE=1`, `CFCODE_FULL_ACCESS=1` (lengkapnya di [docs/config.md](docs/config.md)). Config file: `~/.cfcode/config.json` (0600, ditulis atomik). Sesi: `~/.cfcode/sessions/` (50 terakhir, rahasia disamarkan).
 
 ## Tool
@@ -131,7 +137,7 @@ Env: `CFROUTER_API_KEY`, `CFROUTER_BASE_URL`, `CFCODE_MODEL`, `CFCODE_AUTO_APPRO
 | `run_command` | **minta izin** | shell di workspace, timeout 120 s default, kill process group |
 | `fetch_url` | **minta izin** | HTTP GET publik saja; loopback/privat/metadata diblokir |
 
-Kartu persetujuan menampilkan argumen penting secara utuh (command, path, isi file: preview awal + ekor + jumlah byte).
+Kartu persetujuan menampilkan argumen penting secara utuh (command, path, isi file: preview awal + ekor + jumlah byte). Untuk `write_file`/`edit_file`, kartu juga menampilkan **pratinjau diff** (`+`/`-` per baris) sebelum Anda menekan Izinkan.
 
 **Konteks & batas**: `context_limit` (default 100000 token, perkiraan 1 token ≈ 4 byte) dan `max_turns` (default 200, rentang 1..1000) bisa diubah di Web UI **Pengaturan**, lewat `cfcode config set context_limit=...` / `max_turns=...`, atau file `config.json`. Saat perkiraan token mencapai 80%, cfcode otomatis meringkas pesan lama (system prompt tetap) dan mengirim `warn` + event `context`. Web UI menampilkan meter konteks di dock komposer (`#ctxMeter`) dan tombol kirim berubah menjadi **Berhenti** (memanggil `POST /api/abort`) saat agent bekerja. Sesi dapat diganti nama, diekspor ke Markdown, atau dihapus dari daftar sesi (ikon ✎ ⤓ ✕ saat hover). Hasil `write_file`/`edit_file` yang berhasil punya tombol **Undo perubahan** (snapshot in-memory 30 menit, sekali pakai; dibatalkan bila file sudah berubah). Panel Files dapat membuka file/folder di luar workspace setelah konfirmasi (grant sekali pakai, berlaku 60 detik).
 
@@ -139,7 +145,7 @@ Kartu persetujuan menampilkan argumen penting secara utuh (command, path, isi fi
 
 - Web UI/API: hanya bind loopback (`--addr` non-loopback ditolak kecuali `CFCODE_ALLOW_REMOTE=1`), wajib token sesi acak (cookie `HttpOnly; SameSite=Strict` atau header `X-Cfcode-Token`), validasi `Host`, `Origin`, `Sec-Fetch-Site`, wajib `Content-Type: application/json`, body dibatasi, CSP + `X-Frame-Options: DENY`.
 - Agent: read-only tool dibatasi workspace; tool mutating + fetch_url butuh izin; prompt system menandai isi file/web sebagai data, bukan instruksi; pesan error & sesi diredaksi dari pola API key.
-- Electron: `contextIsolation`, `nodeIntegration:false`, `sandbox:true`, `will-navigate` guard, permission handler menolak semua izin kecuali `clipboard-sanitized-write` untuk tombol Salin kode, binary diambil dari `resources` (tidak dari `PATH`).
+- Electron: `contextIsolation`, `nodeIntegration:false`, `sandbox:true`, `will-navigate` guard, permission handler hanya mengizinkan `clipboard-sanitized-write` (tombol Salin kode) dan `notifications` (notifikasi selesai/approval), binary diambil dari `resources` (tidak dari `PATH`).
 - Integritas rilis: workflow gagal tanpa `RELEASE_SIGNING_KEY` dan harus memublikasikan `SHA256SUMS` + tanda tangan Ed25519 `SHA256SUMS.sig`. Installer CLI memverifikasi checksum dan memverifikasi tanda tangan bila file signature serta `openssl` tersedia. Jalur updater manual Electron (Linux `.deb`/macOS) menolak lanjut jika manifest, signature, atau checksum aset tidak ada, dan wajib memverifikasi signature memakai kunci publik yang dibundel. Workflow mem-pin izin minimal dan menolak dispatch dari branch selain `main`. Di Linux, tool file memakai rantai `openat`+`O_NOFOLLOW` (anti-TOCTOU symlink).
 
 ### Backend eksternal (opsional)

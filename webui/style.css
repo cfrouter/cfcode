@@ -789,3 +789,11 @@ button.backend-chip:hover { background: var(--hover); }
 .diag-actions { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 10px; }
 
 .desktop-status{position:fixed;z-index:100;top:10px;left:50%;transform:translateX(-50%);max-width:min(720px,calc(100vw - 24px));padding:10px 14px;border:1px solid var(--border-l2);border-radius:12px;background:var(--bg-layer-2);box-shadow:0 8px 28px #0003;color:var(--label-1);font-size:13px}
+
+.slash-note { font: 12px/1.55 var(--mono); color: var(--label-2); white-space: pre-wrap; border-left: 2px solid var(--border-l2); padding: 2px 0 2px 10px; margin: 6px 0; overflow-wrap: anywhere; }
+.approval pre.diff { max-height: 240px; white-space: pre; }
+.approval pre.diff span { display: block; white-space: pre; }
+.approval pre.diff .d-add { color: var(--ok); background: rgba(34,197,94,.10); }
+.approval pre.diff .d-del { color: var(--err); background: rgba(236,19,19,.10); }
+.approval pre.diff .d-hunk { color: var(--label-3); }
+.approval pre.diff .d-ctx { color: var(--label-2); }

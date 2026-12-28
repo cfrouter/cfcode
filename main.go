@@ -13,7 +13,7 @@ import (
 )
 
 // Version diisi dari VERSION lewat go:generate / ldflags.
-var Version = "0.2.2"
+var Version = "0.3.0"
 
 const usageText = `cfcode - coding agent untuk CFrouter
 

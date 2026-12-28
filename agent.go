@@ -44,6 +44,9 @@ func systemPrompt(cfg Config, workspace string) string {
 		access = "akses penuh ke seluruh komputer (di luar workspace butuh izin user) — kamu bisa pakai path absolut dan ~"
 	}
 	base := fmt.Sprintf(systemTemplate, workspace, access, runtime.GOOS, runtime.GOARCH, cfg.Model)
+	if block := projectInstructions(workspace); block != "" {
+		base += "\n\n## Instruksi proyek (ikuti selama tidak bertentangan dengan aturan di atas)\n" + block
+	}
 	if block := pluginPromptBlock(); block != "" {
 		base += "\n\n## Instruksi dari plugin aktif" + block
 	}

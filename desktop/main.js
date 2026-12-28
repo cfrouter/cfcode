@@ -346,9 +346,10 @@ function setupUpdater() {
 }
 
 // cfcode desktop — Electron shell untuk cfcode (server lokal Go + Web UI).
-const { app, BrowserWindow, Menu, dialog, shell, session, nativeTheme, ipcMain, screen } = require("electron");
+const { app, BrowserWindow, Menu, Tray, nativeImage, dialog, shell, session, nativeTheme, ipcMain, screen } = require("electron");
 const { autoUpdater } = require("electron-updater");
 const { resolveWindowBounds } = require("./window-bounds");
+const { setLinuxAutostart } = require("./autostart");
 const { spawn } = require("child_process");
 const crypto = require("crypto");
 const path = require("path");
@@ -374,6 +375,120 @@ const MAX_RECOVERY_ATTEMPTS = 3;
 // Semua proses `cfcode web` yang pernah di-spawn (termasuk yang lahir dari
 // restart/pemulihan) supaya saat app keluar tidak ada yang tertinggal.
 const liveProcs = new Set();
+
+// ---------- pengaturan desktop (tray, close-to-tray, autostart) ----------
+let tray = null;
+const desktopSettings = { closeToTray: true, autostart: false };
+
+function desktopSettingsFile() {
+  return path.join(app.getPath("userData"), "desktop-settings.json");
+}
+function loadDesktopSettings() {
+  try {
+    const j = JSON.parse(fs.readFileSync(desktopSettingsFile(), "utf8")) || {};
+    if (typeof j.closeToTray === "boolean") desktopSettings.closeToTray = j.closeToTray;
+    if (typeof j.autostart === "boolean") desktopSettings.autostart = j.autostart;
+  } catch (_) {}
+}
+function saveDesktopSettings() {
+  try {
+    fs.writeFileSync(desktopSettingsFile(), JSON.stringify(desktopSettings));
+  } catch (_) {}
+}
+
+// Autostart saat login: Windows/macOS lewat login item Electron, Linux lewat
+// ~/.config/autostart/cfcode.desktop.
+function applyAutostart(enabled) {
+  desktopSettings.autostart = !!enabled;
+  saveDesktopSettings();
+  try {
+    if (process.platform === "linux") {
+      setLinuxAutostart(app.getPath("appData"), process.env.APPIMAGE || process.execPath, !!enabled);
+      return true;
+    }
+    app.setLoginItemSettings({ openAtLogin: !!enabled, path: process.execPath, args: [] });
+    return true;
+  } catch (e) {
+    log("autostart gagal: " + (e && e.message));
+    return false;
+  }
+}
+
+function trayImage() {
+  try {
+    let img = nativeImage.createFromPath(path.join(__dirname, "build", "icon.png"));
+    if (img.isEmpty()) return null;
+    const size = process.platform === "darwin" ? 18 : 22;
+    img = img.resize({ width: size, height: size });
+    return img;
+  } catch (_) {
+    return null;
+  }
+}
+
+function showMainWindow() {
+  const alive = (s) => s && s.win && !s.win.isDestroyed();
+  const s = alive(focusedSession) ? focusedSession : sessions.find(alive);
+  if (!s) {
+    openSession().then((ns) => {
+      if (alive(ns)) { try { ns.win.show(); ns.win.focus(); } catch (_) {} }
+    }).catch((e) => log("gagal buka sesi: " + (e && e.message)));
+    return;
+  }
+  try {
+    if (s.win.isMinimized()) s.win.restore();
+    s.win.show();
+    s.win.focus();
+  } catch (_) {}
+}
+
+function buildTrayMenu() {
+  return Menu.buildFromTemplate([
+    { label: "Buka cfcode", click: () => showMainWindow() },
+    { label: "Jendela baru", click: () => openSession().catch((e) => log("gagal buka sesi: " + e.message)) },
+    { type: "separator" },
+    {
+      label: "Jalankan saat login",
+      type: "checkbox",
+      checked: !!desktopSettings.autostart,
+      click: (item) => { applyAutostart(item.checked); refreshTray(); },
+    },
+    {
+      label: "Tutup jendela ke tray",
+      type: "checkbox",
+      checked: !!desktopSettings.closeToTray,
+      click: (item) => { desktopSettings.closeToTray = !!item.checked; saveDesktopSettings(); refreshTray(); },
+    },
+    { type: "separator" },
+    { label: "Periksa pembaruan…", click: () => checkUpdatesManual().catch(() => {}) },
+    { label: "Keluar", click: () => { app.isQuitting = true; app.quit(); } },
+  ]);
+}
+
+function refreshTray() {
+  if (!tray) return;
+  try { tray.setContextMenu(buildTrayMenu()); } catch (_) {}
+}
+
+function createTray() {
+  if (tray) return;
+  try {
+    const img = trayImage();
+    if (!img) {
+      log("tray tidak dibuat: ikon tidak ditemukan");
+      return;
+    }
+    tray = new Tray(img);
+    tray.setToolTip("cfcode — coding agent CFrouter");
+    tray.on("click", () => { if (process.platform !== "darwin") showMainWindow(); });
+    tray.on("double-click", () => showMainWindow());
+    refreshTray();
+    log("tray aktif");
+  } catch (e) {
+    log("tray tidak tersedia: " + (e && e.message));
+    tray = null;
+  }
+}
 
 function dialogParent() {
   if (focusedSession && focusedSession.win && !focusedSession.win.isDestroyed()) return focusedSession.win;
@@ -976,7 +1091,18 @@ function createSessionWindow(sess) {
     win.show();
   });
   win.on("focus", () => { focusedSession = sess; });
-  win.on("close", () => saveWindowState(win));
+  win.on("close", (e) => {
+    saveWindowState(win);
+    // Tutup jendela = sembunyikan ke tray: server lokal, connector, dan tugas
+    // otomatis tetap hidup. "Keluar" dari tray/menu yang benar-benar berhenti.
+    if (!app.isQuitting && desktopSettings.closeToTray && tray) {
+      e.preventDefault();
+      try { win.hide(); } catch (_) {}
+      log("jendela ditutup → disembunyikan ke tray");
+    } else {
+      log("jendela ditutup (quit) quitting=" + !!app.isQuitting + " closeToTray=" + desktopSettings.closeToTray + " tray=" + !!tray);
+    }
+  });
   win.on("closed", () => {
     sess.closed = true;
     sess.win = null;
@@ -1102,6 +1228,10 @@ if (!gotLock) {
       try { if (fs.statSync(a).isDirectory()) { argDir = path.resolve(a); break; } } catch (_) {}
     }
     (async () => {
+      // Tanpa argumen folder: kalau semua jendela tersembunyi di tray, tampilkan
+      // yang ada dulu daripada membuka sesi baru.
+      const anyVisible = sessions.some((s) => s.win && !s.win.isDestroyed() && s.win.isVisible());
+      if (!argDir && !anyVisible && sessions.length) { showMainWindow(); return; }
       if (argDir && ensureWritableDir(argDir)) {
         const sess = focusedSession || sessions[0];
         if (sess && !sess.closed) {
@@ -1159,9 +1289,12 @@ if (!gotLock) {
     const argDir = folderArg();
     if (argDir && ensureWritableDir(argDir)) saveWorkspace(argDir);
     // Tolak semua permintaan izin kecuali clipboard tulis (tombol Salin kode).
-    const allowPerm = (p) => p === "clipboard-sanitized-write";
+    const allowPerm = (p) => p === "clipboard-sanitized-write" || p === "notifications";
     session.defaultSession.setPermissionRequestHandler((_wc, permission, callback) => callback(allowPerm(permission)));
     session.defaultSession.setPermissionCheckHandler((_wc, permission) => allowPerm(permission));
+    loadDesktopSettings();
+    createTray();
+    if (desktopSettings.autostart) applyAutostart(true);
     buildMenu();
     createSplash();
     try {

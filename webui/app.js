@@ -292,6 +292,17 @@ function addSubBlock(ctx, name) {
   return { el, st: el.querySelector('.st'), mdEl: el.querySelector('.md'), raw: '' };
 }
 
+// Notifikasi desktop (hanya saat jendela tidak fokus); di Electron izin
+// `notifications` sudah diizinkan main process.
+function notifyDesktop(title, body) {
+  try {
+    if (typeof Notification === 'undefined' || Notification.permission !== 'granted') return;
+    if (!document.hidden && document.hasFocus()) return;
+    const n = new Notification(title, { body: body || '' });
+    n.onclick = () => { try { window.focus(); n.close(); } catch (_) {} };
+  } catch (_) {}
+}
+
 function showApproval(ctx, ev) {
   const card = document.createElement('div');
   card.className = 'approval';
@@ -303,6 +314,23 @@ function showApproval(ctx, ev) {
     </div>`;
   card.querySelector('code').textContent = ev.name;
   card.querySelector('pre').textContent = ev.args || '';
+  // Pratinjau diff (write_file/edit_file) sebelum user memberi izin.
+  if (ev.diff) {
+    const diff = document.createElement('pre');
+    diff.className = 'diff';
+    const diffLines = String(ev.diff).split('\n');
+    if (diffLines.length && diffLines[diffLines.length - 1] === '') diffLines.pop();
+    diffLines.forEach((line) => {
+      const row = document.createElement('span');
+      const plus = line.startsWith('+') && !line.startsWith('+++');
+      const minus = line.startsWith('-') && !line.startsWith('---');
+      row.className = plus ? 'd-add' : minus ? 'd-del' : line.startsWith('@@') ? 'd-hunk' : 'd-ctx';
+      row.textContent = line + '\n';
+      diff.appendChild(row);
+    });
+    card.querySelector('pre').insertAdjacentElement('afterend', diff);
+  }
+  notifyDesktop('cfcode butuh persetujuan', 'Tool ' + ev.name + ' menunggu izin Anda');
   const row = card.querySelector('.row');
   ctx.bubble.appendChild(card);
   setRunning(ctx, 'Menunggu persetujuan Anda');
@@ -374,9 +402,103 @@ async function abortAndWaitIdle(timeoutMs = 20000) {
   if (els.send) { els.send.classList.remove('stop'); els.send.title = ''; }
 }
 
+const PROMPTS_KEY = 'cfcode-prompts-v1';
+function loadPrompts() {
+  try {
+    const j = JSON.parse(localStorage.getItem(PROMPTS_KEY) || '{}');
+    return j && typeof j === 'object' && !Array.isArray(j) ? j : {};
+  } catch (_) { return {}; }
+}
+function savePrompts(p) {
+  try { localStorage.setItem(PROMPTS_KEY, JSON.stringify(p)); } catch (_) {}
+}
+function addSlashNote(text) {
+  showEmpty(false);
+  const d = document.createElement('div');
+  d.className = 'slash-note';
+  d.textContent = text;
+  els.thread.appendChild(d);
+  scrollBottom();
+}
+// Perintah bawaan Web UI: /help /new /compact /context /export /prompt /simpan.
+// Mengembalikan true bila perintah ditangani (tidak dikirim ke model).
+async function handleSlashCommand(raw) {
+  const m = raw.match(/^\/([a-zA-Z0-9_-]+)(?:\s+([\s\S]*))?$/);
+  if (!m) return false;
+  const cmd = m[1].toLowerCase();
+  const arg = (m[2] || '').trim();
+  switch (cmd) {
+    case 'help': {
+      const list = ['/new — sesi baru', '/compact — ringkas konteks percakapan', '/context — status konteks',
+        '/export — unduh sesi ini (.md)', '/prompt [nama] — daftar / pakai prompt tersimpan',
+        '/simpan <nama> <isi> — simpan prompt', '/model <id> — ganti model', '/help — daftar ini'];
+      if (state.pluginCommands.length) list.push('Plugin: ' + state.pluginCommands.map((n) => '/' + n).join(' · '));
+      addSlashNote('Perintah:\n' + list.join('\n'));
+      return true;
+    }
+    case 'new': case 'clear': case 'reset':
+      $('#newChat').click();
+      return true;
+    case 'compact': {
+      if (state.busy) { toast('Masih ada permintaan berjalan — tunggu selesai'); return true; }
+      try {
+        const r = await fetch('/api/compact', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+        const j = await r.json().catch(() => ({}));
+        if (!r.ok) throw new Error(j.error || ('HTTP ' + r.status));
+        if (j.compacted) toast('Konteks diringkas: ' + j.before + ' → ' + j.messages + ' pesan · ' + fmtTokens(j.tokens_before) + ' → ' + fmtTokens(j.tokens) + ' token');
+        else toast('Belum ada yang bisa diringkas');
+        await loadConfig();
+      } catch (e) { toast('Compaction gagal: ' + (e.message || e)); }
+      return true;
+    }
+    case 'context': {
+      const c = state.live.ctx || {};
+      const lim = c.limit || 0;
+      const tok = c.tokens || 0;
+      const pct = lim ? Math.round(tok * 100 / lim) : 0;
+      toast('Konteks: ~' + fmtExact(tok) + ' / ' + fmtExact(lim) + ' token (' + pct + '%) · ' + (c.messages || 0) + ' pesan');
+      return true;
+    }
+    case 'export':
+      if (!state.activeSession) { toast('Belum ada sesi untuk diekspor'); return true; }
+      exportSession({ name: state.activeSession });
+      return true;
+    case 'prompt': {
+      const prompts = loadPrompts();
+      const names = Object.keys(prompts);
+      if (!arg) {
+        addSlashNote(names.length ? 'Prompt tersimpan:\n' + names.map((n) => '/prompt ' + n).join('\n') : 'Belum ada prompt tersimpan. Pakai: /simpan <nama> <isi>');
+        return true;
+      }
+      if (!Object.prototype.hasOwnProperty.call(prompts, arg)) { toast('Prompt tidak ditemukan: ' + arg); return true; }
+      els.input.value = String(prompts[arg] || '');
+      autoGrow();
+      els.input.focus();
+      toast('Prompt "' + arg + '" dimuat — tekan Enter untuk mengirim');
+      return true;
+    }
+    case 'simpan': case 'save': {
+      const pm = arg.match(/^([a-zA-Z0-9_-]{1,32})\s+([\s\S]+)$/);
+      if (!pm) { toast('Format: /simpan <nama> <isi prompt>'); return true; }
+      const prompts = loadPrompts();
+      prompts[pm[1]] = pm[2].trim();
+      savePrompts(prompts);
+      toast('Prompt "' + pm[1] + '" disimpan');
+      return true;
+    }
+  }
+  return false;
+}
+
 async function send(text) {
   text = (text || '').trim();
-  if (!text || state.busy) return;
+  if (!text) return;
+  if (text.startsWith('/') && await handleSlashCommand(text)) return;
+  if (state.busy) return;
+  // Minta izin notifikasi desktop sekali (butuh gesture user = pengiriman pesan).
+  try {
+    if (typeof Notification !== 'undefined' && Notification.permission === 'default') Notification.requestPermission().catch(() => {});
+  } catch (_) {}
   const originalText = text;
   // Perintah dari plugin (mis. /review) -> prompt plugin.
   const slash = text.match(/^\/([a-zA-Z0-9_-]+)\s*([\s\S]*)$/);
@@ -458,6 +580,10 @@ async function send(text) {
     els.send.title = '';
     state.current = null;
     state.justFinishedAt = Date.now();
+    {
+      const doneText = ((ctx.mdEl && ctx.mdEl.textContent) || '').replace(/\s+/g, ' ').trim().slice(0, 140);
+      notifyDesktop('cfcode selesai', doneText || 'Tugas selesai');
+    }
     els.input.focus();
     loadConfig();
     loadSessions();
