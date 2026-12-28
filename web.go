@@ -19,6 +19,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 )
@@ -74,6 +75,10 @@ type webServer struct {
 	// di request berikutnya, bukan menunggu restart.
 	cfgFileSig string
 	cfgFileAt  time.Time
+	// connectorsActive: bridge Telegram/Discord boleh jalan di proses ini.
+	// Di desktop hanya satu jendela pemilik; bisa dipindah runtime lewat
+	// POST /api/connectors/active tanpa restart server.
+	connectorsActive atomic.Bool
 }
 
 var webToken string
@@ -147,7 +152,9 @@ func newWebServer(cfg Config, allowedHosts []string) *webServer {
 	}
 	tok := ensureWebToken()
 	setActiveSecrets(cfg.APIKey, tok)
-	return &webServer{cfg: cfg, token: tok, allowedHosts: hosts, pending: map[string]*pendingApproval{}}
+	s := &webServer{cfg: cfg, token: tok, allowedHosts: hosts, pending: map[string]*pendingApproval{}}
+	s.connectorsActive.Store(connectorsEnabledInThisProcess())
+	return s
 }
 
 func writeJSON(w http.ResponseWriter, code int, v any) {
@@ -209,6 +216,7 @@ func (s *webServer) handleConfig(w http.ResponseWriter, r *http.Request) {
 			"context_limit":  configContextLimit(cfg),
 			"context":        map[string]any{"tokens": ctxTok, "limit": configContextLimit(cfg), "messages": nMsgs},
 			"busy":           busy,
+			"plan_mode":      planModeEnabled(),
 		})
 	case "POST":
 		configMu.Lock()
@@ -497,6 +505,48 @@ func (s *webServer) handleCompact(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// handleConnectorsActive menyalakan/mematikan bridge Telegram/Discord pada
+// proses ini tanpa restart (dipakai desktop saat memindahkan kepemilikan
+// connector antar jendela).
+func (s *webServer) handleConnectorsActive(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, 405, map[string]any{"error": "metode tidak didukung — gunakan POST"})
+		return
+	}
+	var body struct {
+		Enabled bool `json:"enabled"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<16)).Decode(&body); err != nil {
+		writeJSON(w, 400, map[string]any{"error": "body JSON tidak valid"})
+		return
+	}
+	s.connectorsActive.Store(body.Enabled)
+	if body.Enabled {
+		go s.reconcileConnectors()
+	} else {
+		stopConnectorBridges()
+	}
+	writeJSON(w, 200, map[string]any{"ok": true, "enabled": body.Enabled})
+}
+
+// handlePlanMode menyalakan/mematikan mode rencana (agent hanya membaca dan
+// menyusun rencana; tool yang mengubah diblokir).
+func (s *webServer) handlePlanMode(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, 405, map[string]any{"error": "metode tidak didukung — gunakan POST"})
+		return
+	}
+	var body struct {
+		Enabled bool `json:"enabled"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<16)).Decode(&body); err != nil {
+		writeJSON(w, 400, map[string]any{"error": "body JSON tidak valid"})
+		return
+	}
+	setPlanMode(body.Enabled)
+	writeJSON(w, 200, map[string]any{"ok": true, "enabled": planModeEnabled()})
+}
+
 func (s *webServer) handleApprove(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeJSON(w, 405, map[string]any{"error": "metode tidak didukung — gunakan POST"})
@@ -615,6 +665,9 @@ func (s *webServer) handleChat(w http.ResponseWriter, r *http.Request) {
 	s.mu.Unlock()
 
 	approver := func(name string, args map[string]any) (bool, string) {
+		if planModeEnabled() && !isReadOnlyTool(name) {
+			return false, "diblokir: mode rencana aktif (hanya tool baca yang diizinkan)"
+		}
 		id := randID()
 		p := &pendingApproval{name: name, args: args, ch: make(chan bool, 1)}
 		s.pendingM.Lock()
@@ -1801,6 +1854,8 @@ func serveWeb(cfg Config, addr string) error {
 	mux.HandleFunc("/api/reset", s.handleReset)
 	mux.HandleFunc("/api/abort", s.handleAbort)
 	mux.HandleFunc("/api/compact", s.handleCompact)
+	mux.HandleFunc("/api/connectors/active", s.handleConnectorsActive)
+	mux.HandleFunc("/api/plan-mode", s.handlePlanMode)
 	mux.HandleFunc("/api/sessions/delete", s.handleSessionDelete)
 	mux.HandleFunc("/api/sessions/rename", s.handleSessionRename)
 	mux.HandleFunc("/api/sessions/export", s.handleSessionExport)
@@ -1858,5 +1913,13 @@ func serveWeb(cfg Config, addr string) error {
 		fmt.Printf("buka: %s\n", cyan("http://"+addr+"/"))
 	}
 	fmt.Printf("%s\n", dim(fmt.Sprintf("model: %s  base: %s  (Ctrl+C untuk berhenti)", cfg.Model, cfg.BaseURL)))
+	if os.Getenv("CFCODE_DESKTOP") == "1" {
+		// Desktop spawn dengan stdin pipe: EOF = proses induk (Electron) mati.
+		// Tanpa ini server lokal jadi yatim saat main process crash/di-kill.
+		go func() {
+			_, _ = io.Copy(io.Discard, os.Stdin)
+			os.Exit(0)
+		}()
+	}
 	return srv.Serve(ln)
 }

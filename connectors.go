@@ -385,7 +385,7 @@ func connectorSig(parts ...string) string {
 
 // reconcileConnectors memulai/menghentikan bridge sesuai connectors.json.
 func (s *webServer) reconcileConnectors() {
-	if !connectorsEnabledInThisProcess() {
+	if !s.connectorsActive.Load() {
 		return
 	}
 	cc, err := loadConnectors()
@@ -453,9 +453,6 @@ func connectorsEnabledInThisProcess() bool {
 }
 
 func (s *webServer) startConnectorSupervisor() {
-	if !connectorsEnabledInThisProcess() {
-		return
-	}
 	go func() {
 		s.reconcileConnectors()
 		go func() { _ = refreshMCPToolsForCurrent() }()

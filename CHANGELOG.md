@@ -2,6 +2,19 @@
 
 Format mengikuti [Keep a Changelog](https://keepachangelog.com/id/1.1.0/).
 
+## [v0.4.0] — 2026-12-28
+
+### Ditambahkan
+- **Mode rencana**: tombol `Rencana` di dock komposer (`POST /api/plan-mode`) — agent hanya boleh memakai tool baca; `write_file`/`edit_file`/`run_command`/`fetch_url` diblokir di approver (bukan cuma di prompt) dan system prompt meminta rencana langkah.
+
+### Diperbaiki (audit desktop)
+- Server lokal tidak lagi yatim saat main process Electron mati mendadak: stdin anak dijadikan pipe dan `cfcode web` (CFCODE_DESKTOP=1) keluar saat stdin EOF; plus handler `uncaughtException`/`unhandledRejection` di main.
+- Pindah kepemilikan connector Telegram/Discord antar jendela tanpa restart server (endpoint `POST /api/connectors/active`) — jendela tersisa tidak reload & turn yang jalan tidak ikut mati.
+- Handler IPC (`cfcode:*`) memvalidasi origin `senderFrame` sebelum melayani.
+- Windows: aplikasi berjalan `asInvoker` (tidak lagi selalu minta UAC/administrator).
+- Menu: tambah Tampilan (zoom in/out/reset, layar penuh, muat ulang), Edit lengkap (undo/redo/cut), peran menu macOS (about/hideOthers/unhide) + handler `activate`, menu Bantuan (dokumentasi, lapor masalah).
+- Batas 2 jendela kini memberi tahu saat dibuka dari menu/tray; `window.json` tidak disimpan saat jendela minimize; update `.deb` menampilkan perintah `sudo dpkg -i` (salin/buka folder) alih-alih membuka archive manager.
+
 ## [v0.3.0] — 2026-12-28
 
 ### Ditambahkan

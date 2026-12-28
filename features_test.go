@@ -146,3 +146,62 @@ func TestHandleCompactEndpoint(t *testing.T) {
 		t.Fatal("pesan ringkasan tidak ditemukan setelah compaction")
 	}
 }
+
+func TestHandleConnectorsActiveToggle(t *testing.T) {
+	s := newWebServer(defaultConfig(), []string{"127.0.0.1:8717"})
+	if !s.connectorsActive.Load() {
+		t.Fatal("default connectorsActive harus mengikuti env (true)")
+	}
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/api/connectors/active", strings.NewReader(`{"enabled":false}`))
+	req.Header.Set("Content-Type", "application/json")
+	s.handleConnectorsActive(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST harus 200, dapat %d: %s", rec.Code, rec.Body.String())
+	}
+	if s.connectorsActive.Load() {
+		t.Fatal("connectorsActive harus false setelah enabled=false")
+	}
+	rec = httptest.NewRecorder()
+	s.handleConnectorsActive(rec, httptest.NewRequest(http.MethodGet, "/api/connectors/active", nil))
+	if rec.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("GET harus 405, dapat %d", rec.Code)
+	}
+	// body rusak → 400
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodPost, "/api/connectors/active", strings.NewReader(`{bukan json`))
+	req.Header.Set("Content-Type", "application/json")
+	s.handleConnectorsActive(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("body rusak harus 400, dapat %d", rec.Code)
+	}
+}
+
+func TestPlanModeEndpointAndPrompt(t *testing.T) {
+	defer setPlanMode(false)
+	s := newWebServer(defaultConfig(), []string{"127.0.0.1:8717"})
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/api/plan-mode", strings.NewReader(`{"enabled":true}`))
+	req.Header.Set("Content-Type", "application/json")
+	s.handlePlanMode(rec, req)
+	if rec.Code != http.StatusOK || !planModeEnabled() {
+		t.Fatalf("plan mode tidak aktif: kode %d body %s", rec.Code, rec.Body.String())
+	}
+	ws := withWorkspace(t)
+	if p := systemPrompt(defaultConfig(), ws); !strings.Contains(p, "MODE RENCANA AKTIF") {
+		t.Fatalf("systemPrompt tanpa blok mode rencana: %q", p[:120])
+	}
+	// tool tulis harus dianggap bukan read-only → guard approver memblokir.
+	if isReadOnlyTool("write_file") || isReadOnlyTool("run_command") || !isReadOnlyTool("read_file") {
+		t.Fatal("klasifikasi read-only tool salah")
+	}
+	rec = httptest.NewRecorder()
+	s.handlePlanMode(rec, httptest.NewRequest(http.MethodGet, "/api/plan-mode", nil))
+	if rec.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("GET harus 405, dapat %d", rec.Code)
+	}
+	setPlanMode(false)
+	if p := systemPrompt(defaultConfig(), ws); strings.Contains(p, "MODE RENCANA AKTIF") {
+		t.Fatal("blok mode rencana masih ada setelah dimatikan")
+	}
+}

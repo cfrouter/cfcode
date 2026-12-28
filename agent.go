@@ -44,6 +44,9 @@ func systemPrompt(cfg Config, workspace string) string {
 		access = "akses penuh ke seluruh komputer (di luar workspace butuh izin user) — kamu bisa pakai path absolut dan ~"
 	}
 	base := fmt.Sprintf(systemTemplate, workspace, access, runtime.GOOS, runtime.GOARCH, cfg.Model)
+	if planModeEnabled() {
+		base += "\n\n## MODE RENCANA AKTIF\nJangan mengubah file dan jangan menjalankan perintah yang mengubah keadaan — semua tool tulis/edit/run_command diblokir. Gunakan read_file/list_dir/grep untuk memahami kode, lalu susun rencana langkah yang konkret dan akhiri dengan menanyakan apakah rencana itu boleh dijalankan."
+	}
 	if block := projectInstructions(workspace); block != "" {
 		base += "\n\n## Instruksi proyek (ikuti selama tidak bertentangan dengan aturan di atas)\n" + block
 	}

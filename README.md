@@ -25,7 +25,7 @@
 | Platform | File | Cara |
 | --- | --- | --- |
 | Android (Termux) | `cfcode-android-arm64` | Lihat [Android (Termux)](#android-termux--tanpa-root) di bawah — CLI + Web UI, tanpa root |
-| Windows 10/11 x64 | `cfcode-setup-windows-x64.exe` | Installer per-user (tanpa elevasi → tombol **Run anyway** tersedia di SmartScreen), auto-launch setelah selesai; aplikasi meminta hak administrator via UAC saat dijalankan (`highestAvailable`); shortcut Desktop & Start Menu, ada uninstaller |
+| Windows 10/11 x64 | `cfcode-setup-windows-x64.exe` | Installer per-user (tanpa elevasi → tombol **Run anyway** tersedia di SmartScreen), auto-launch setelah selesai; aplikasi berjalan sebagai user biasa (`asInvoker`, tanpa UAC — jalankan sebagai administrator hanya bila perlu); shortcut Desktop & Start Menu, ada uninstaller |
 | macOS Apple Silicon | `cfcode-macos-arm64.zip` | Unzip → pindahkan `cfcode.app` ke Applications |
 | macOS Intel | `cfcode-macos-x64.zip` | Sama seperti di atas |
 | Linux x64 | `cfcode-linux-amd64.deb` / `cfcode-linux-x86_64.AppImage` | `sudo dpkg -i …deb` atau `chmod +x …AppImage && ./…AppImage` |
@@ -120,6 +120,8 @@ cfcode models [filter]             # daftar model
 Perintah REPL: `/help`, `/new`, `/model [id]`, `/models [filter]`, `/approve [on|off]`, `/compact`, `/context`, `/session`, `/exit`.
 
 Perintah Web UI (ketik di komposer): `/help`, `/new`, `/compact` (ringkas riwayat sekarang), `/context`, `/export` (unduh sesi `.md`), `/model <id>`, `/prompt` (daftar prompt tersimpan), `/prompt <nama>` (muat ke input), `/simpan <nama> <isi>` (simpan prompt di perangkat), plus perintah dari plugin.
+
+**Mode rencana**: tombol `Rencana` di dock komposer (atau `POST /api/plan-mode`) membuat agent hanya membaca dan menyusun rencana — tool yang mengubah file/menjalankan perintah diblokir di approver selama mode aktif.
 
 **Aturan proyek**: taruh `AGENTS.md` (standar industri) atau `CFCODE.md` di root workspace — isinya otomatis masuk ke system prompt tiap turn (maks 16 KB per file, file biner/terlalu besar dilewati). Contoh isi: perintah build/test, gaya kode, hal yang dilarang.
 

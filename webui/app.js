@@ -7,7 +7,7 @@ const els = {
   input: $('#input'), send: $('#send'),
   modelBtn: $('#modelBtn'), modelName: $('#modelName'), modelPop: $('#modelPop'),
   modelSearch: $('#modelSearch'), modelList: $('#modelList'),
-  ctxMeter: $('#ctxMeter'), ctxMeterSettings: $('#ctxMeterSettings'),
+  ctxMeter: $('#ctxMeter'), ctxMeterSettings: $('#ctxMeterSettings'), planPill: $('#planPill'),
   activityPill: $('#activityPill'), usagePill: $('#usagePill'), dockDialog: $('#dockDialog'),
   sessions: $('#sessions'), sessionSearch: $('#sessionSearch'), wsName: $('#wsName'),
   projectRow: $('#projectRow'), projectName: $('#projectName'), wsRegion: $('#wsRegion'), searchToggle: $('#searchToggle'),
@@ -23,7 +23,7 @@ const els = {
 };
 
 const state = {
-  config: {}, models: [], sessions: [], busy: false, current: null, keyToastShown: false,
+  config: {}, models: [], sessions: [], busy: false, current: null, keyToastShown: false, planMode: false,
   authToastShown: false,
   aborting: false,
   activeSession: null, rpPath: '', rpTab: 'files', sbCollapsed: false, wsCollapsed: false,
@@ -1228,6 +1228,14 @@ async function loadConfig() {
     }
     const c = await cfgResp.json();
     state.config = c;
+    state.planMode = !!c.plan_mode;
+    if (els.planPill) {
+      els.planPill.classList.toggle('active', state.planMode);
+      els.planPill.setAttribute('aria-pressed', state.planMode ? 'true' : 'false');
+      els.planPill.title = state.planMode
+        ? 'Mode rencana AKTIF — tool yang mengubah diblokir. Klik untuk mematikan.'
+        : 'Mode rencana: agent hanya membaca dan menyusun rencana';
+    }
     // Sinkronkan status busy dari server: tab/jendela lain bisa sedang
     // menjalankan turn (tombol kirim harus jadi Berhenti, bukan mengirim baru).
     if (c.busy !== state.busyFromServer) {
@@ -1606,6 +1614,21 @@ if (els.burger) els.burger.setAttribute('aria-expanded', 'false');
 try { applySidebar(localStorage.getItem(SB_KEY) === '1'); } catch (_) { applySidebar(false); }
 setSidebarA11y();
 if ($('#brandBtn')) $('#brandBtn').onclick = () => $('#newChat').click();
+if (els.planPill) els.planPill.onclick = async () => {
+  const next = !state.planMode;
+  try {
+    const r = await fetch('/api/plan-mode', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ enabled: next }) });
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(j.error || ('HTTP ' + r.status));
+    state.planMode = !!j.enabled;
+    els.planPill.classList.toggle('active', state.planMode);
+    els.planPill.setAttribute('aria-pressed', state.planMode ? 'true' : 'false');
+    els.planPill.title = state.planMode
+      ? 'Mode rencana AKTIF — tool yang mengubah diblokir. Klik untuk mematikan.'
+      : 'Mode rencana: agent hanya membaca dan menyusun rencana';
+    toast(state.planMode ? 'Mode rencana aktif — agent hanya membaca dan menyusun rencana' : 'Mode rencana nonaktif');
+  } catch (e) { toast('Gagal mengubah mode rencana: ' + (e.message || e)); }
+};
 if ($('#wsChip')) $('#wsChip').onclick = () => toast(state.config.workspace || 'workspace');
 if (els.searchToggle) els.searchToggle.onclick = () => {
   els.wsRegion.classList.add('search-open');

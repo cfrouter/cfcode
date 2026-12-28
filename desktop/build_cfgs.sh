@@ -20,7 +20,7 @@ cat > "$1" <<JSON
   "directories": { "output": "$OUT", "buildResources": "build" },
   "files": ["main.js", "preload.js", "package.json", "updater-integrity.js", "window-bounds.js", "autostart.js", "build/icon.png"],
   "extraResources": [ { "from": "$2", "to": "$3" } ],
-  "win": { "target": [{ "target": "nsis", "arch": ["x64"] }], "artifactName": "cfcode-setup-windows-\${arch}.\${ext}", "icon": "build/icon.png", "requestedExecutionLevel": "highestAvailable" },
+  "win": { "target": [{ "target": "nsis", "arch": ["x64"] }], "artifactName": "cfcode-setup-windows-\${arch}.\${ext}", "icon": "build/icon.png", "requestedExecutionLevel": "asInvoker" },
   "nsis": { "oneClick": false, "perMachine": false, "allowElevation": false, "allowToChangeInstallationDirectory": true, "createDesktopShortcut": true, "createStartMenuShortcut": true, "shortcutName": "cfcode", "runAfterFinish": true, "uninstallDisplayName": "cfcode", "deleteAppDataOnUninstall": false },
   "mac": { "target": ["zip"], "artifactName": "cfcode-macos-\${arch}.\${ext}", "icon": "build/icon.png", "category": "public.app-category.developer-tools", "identity": null },
   "linux": { "target": ["deb", "AppImage"], "artifactName": "cfcode-linux-\${arch}.\${ext}", "icon": "build/icon.png", "category": "Development", "synopsis": "Coding agent untuk CFrouter", "description": "cfcode — Coding agent untuk CFrouter (aplikasi desktop + CLI)", "maintainer": "CFrouter <cfrouter@users.noreply.github.com>" },

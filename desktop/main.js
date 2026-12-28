@@ -324,6 +324,24 @@ async function installUpdateNow() {
       setUpdateState({ status: "manual-available", path: "", percent: 0, message: "File installer tidak ditemukan — unduh ulang." });
       return false;
     }
+    // .deb: tampilkan perintah dpkg (xdg-open bisa membuka archive manager).
+    if (process.platform === "linux" && /\.deb$/i.test(updateState.path)) {
+      const cmd = 'sudo dpkg -i "' + updateState.path + '"';
+      try {
+        const r = await dialog.showMessageBox(dialogParent(), {
+          type: "info",
+          title: "cfcode",
+          message: "Pasang paket .deb lewat terminal",
+          detail: cmd,
+          buttons: ["Salin perintah", "Buka folder", "Tutup"],
+          defaultId: 0,
+          cancelId: 2,
+        });
+        if (r.response === 0) { clipboard.writeText(cmd); return true; }
+        if (r.response === 1) { shell.showItemInFolder(updateState.path); return true; }
+        return false;
+      } catch (_) {}
+    }
     // shell.openPath mengembalikan string error ("" = sukses).
     const err = await shell.openPath(updateState.path);
     if (err) {
@@ -346,7 +364,7 @@ function setupUpdater() {
 }
 
 // cfcode desktop — Electron shell untuk cfcode (server lokal Go + Web UI).
-const { app, BrowserWindow, Menu, Tray, nativeImage, dialog, shell, session, nativeTheme, ipcMain, screen } = require("electron");
+const { app, BrowserWindow, Menu, Tray, nativeImage, dialog, shell, session, nativeTheme, ipcMain, screen, clipboard } = require("electron");
 const { autoUpdater } = require("electron-updater");
 const { resolveWindowBounds } = require("./window-bounds");
 const { setLinuxAutostart } = require("./autostart");
@@ -375,6 +393,19 @@ const MAX_RECOVERY_ATTEMPTS = 3;
 // Semua proses `cfcode web` yang pernah di-spawn (termasuk yang lahir dari
 // restart/pemulihan) supaya saat app keluar tidak ada yang tertinggal.
 const liveProcs = new Set();
+
+// Jaring pengaman main process: jangan tinggalkan server lokal yatim saat crash.
+process.on("uncaughtException", (err) => {
+  log("uncaughtException: " + ((err && err.stack) || err));
+  for (const p of liveProcs) {
+    try { p.kill("SIGKILL"); } catch (_) {}
+  }
+  try { dialog.showErrorBox("cfcode", "Kesalahan tak terduga: " + (err && err.message)); } catch (_) {}
+  app.exit(1);
+});
+process.on("unhandledRejection", (err) => {
+  log("unhandledRejection: " + ((err && err.stack) || err));
+});
 
 // ---------- pengaturan desktop (tray, close-to-tray, autostart) ----------
 let tray = null;
@@ -445,7 +476,7 @@ function showMainWindow() {
 function buildTrayMenu() {
   return Menu.buildFromTemplate([
     { label: "Buka cfcode", click: () => showMainWindow() },
-    { label: "Jendela baru", click: () => openSession().catch((e) => log("gagal buka sesi: " + e.message)) },
+    { label: "Jendela baru", click: () => openSession(true).catch((e) => log("gagal buka sesi: " + e.message)) },
     { type: "separator" },
     {
       label: "Jalankan saat login",
@@ -488,6 +519,21 @@ function createTray() {
     log("tray tidak tersedia: " + (e && e.message));
     tray = null;
   }
+}
+
+// sessionForEvent: sesi pemilik event IPC ini, hanya bila frame pengirim
+// berasal dari origin server sesi tersebut (defense-in-depth bila renderer kena XSS).
+function sessionForEvent(ev) {
+  const s = sessions.find((x) => x.win && !x.win.isDestroyed() && x.win.webContents === ev.sender);
+  if (!s) return null;
+  try {
+    const frame = ev.senderFrame;
+    if (!frame || !frame.url) return null;
+    if (new URL(frame.url).origin !== s.origin) return null;
+  } catch (_) {
+    return null;
+  }
+  return s;
 }
 
 function dialogParent() {
@@ -718,6 +764,7 @@ function loadWindowState() {
 function saveWindowState(win) {
   if (!win || win.isDestroyed()) return;
   try {
+    if (win.isMinimized()) return; // bounds saat minimize tidak mewakili posisi normal
     const maximized = win.isMaximized();
     const b = maximized ? win.getNormalBounds() : win.getBounds();
     fs.writeFileSync(windowStateFile(), JSON.stringify({ ...b, maximized }));
@@ -752,6 +799,36 @@ function readLocalServerVersion(sess) {
   });
 }
 
+// postServerJSON: kirim POST JSON ke server lokal satu sesi (pakai token sesi).
+function postServerJSON(sess, urlPath, body, timeoutMs = 3000) {
+  return new Promise((resolve, reject) => {
+    const data = Buffer.from(JSON.stringify(body || {}));
+    const req = http.request(
+      {
+        host: "127.0.0.1",
+        port: sess.port,
+        path: urlPath,
+        method: "POST",
+        timeout: timeoutMs,
+        headers: { "Content-Type": "application/json", "Content-Length": data.length, "X-Cfcode-Token": sess.token },
+      },
+      (res) => {
+        let out = "";
+        res.setEncoding("utf8");
+        res.on("data", (d) => { if (out.length < 4096) out += d; });
+        res.on("end", () => {
+          if (res.statusCode !== 200) return reject(new Error("HTTP " + res.statusCode));
+          try { resolve(JSON.parse(out || "{}")); } catch (e) { reject(e); }
+        });
+        res.on("error", reject);
+      }
+    );
+    req.on("error", reject);
+    req.on("timeout", () => req.destroy(new Error("timeout")));
+    req.end(data);
+  });
+}
+
 async function stopServerProc(proc, expectedStop = true) {
   if (!proc) return;
   if (expectedStop) proc.expectedStop = true;
@@ -775,9 +852,12 @@ async function spawnServer(ws, preferSavedPort, connectorsEnabled = false) {
     proc = spawn(bin, ["web", "--port", `127.0.0.1:${port}`], {
       cwd: ws,
       windowsHide: true,
-      stdio: ["ignore", fd, fd],
+      // stdin PIPE: Go (CFCODE_DESKTOP=1) memantau EOF stdin; kalau main
+      // process mati, pipe tertutup dan server lokal ikut berhenti (tidak yatim).
+      stdio: ["pipe", fd, fd],
       env: { ...process.env, CFCODE_WEB_TOKEN: token, CFCODE_ONCE_NONCE: nonce, CFCODE_DESKTOP: "1", CFCODE_CONNECTORS_DISABLED: connectorsEnabled ? "" : "1" },
     });
+    if (proc.stdin) proc.stdin.on("error", () => {});
   } finally {
     try { fs.closeSync(fd); } catch (_) {}
   }
@@ -1115,9 +1195,12 @@ function createSessionWindow(sess) {
       connectorOwner = null;
       const next = sessions[0];
       if (next && next.win && !next.win.isDestroyed()) {
-        // Pindahkan kepemilikan connector ke jendela yang masih hidup.
+        // Pindahkan kepemilikan connector ke jendela yang masih hidup TANPA
+        // restart server (restart = reload UI, turn yang jalan ikut mati).
         connectorOwner = next;
-        restartSession(next, next.workspace).catch((e) => log("handoff connector gagal: " + (e && e.message)));
+        postServerJSON(next, "/api/connectors/active", { enabled: true })
+          .then(() => log("connector dipindah ke jendela tersisa"))
+          .catch((e) => log("handoff connector gagal: " + (e && e.message)));
       }
     }
     stopServerProc(sess.proc, true).catch(() => {});
@@ -1166,19 +1249,30 @@ function createSessionWindow(sess) {
 }
 
 // openSession membuka jendela baru dengan server cfcode sendiri (maks 2).
+// explicit=true (menu/tray) → beri tahu user bila batas 2 jendela tercapai.
 let openSessionBusy = false;
-async function openSession() {
+async function openSession(explicit = false) {
   if (openSessionBusy) return null;
   openSessionBusy = true;
   try {
     if (sessions.length >= MAX_SESSIONS) {
-    const target = focusedSession && focusedSession.win ? focusedSession.win : dialogParent();
-    if (target && !target.isDestroyed()) {
-      if (target.isMinimized && target.isMinimized()) target.restore();
-      target.focus && target.focus();
+      const target = focusedSession && focusedSession.win ? focusedSession.win : dialogParent();
+      if (target && !target.isDestroyed()) {
+        if (target.isMinimized && target.isMinimized()) target.restore();
+        target.focus && target.focus();
+      }
+      if (explicit) {
+        try {
+          dialog.showMessageBox(dialogParent(), {
+            type: "info",
+            title: "cfcode",
+            message: "Maksimal 2 jendela",
+            detail: "Tutup salah satu jendela dulu untuk membuka sesi baru.",
+          }).catch(() => {});
+        } catch (_) {}
+      }
+      return null;
     }
-    return null;
-  }
     const isFirst = sessions.length === 0;
     const ws = workspaceDir();
     const ownsConnectors = isFirst;
@@ -1193,26 +1287,66 @@ async function openSession() {
 }
 
 function buildMenu() {
-  const menu = Menu.buildFromTemplate([
-    {
-      label: "cfcode",
-      submenu: [
-        { label: "Jendela baru (sesi baru)", accelerator: "CmdOrCtrl+Shift+N", click: () => openSession().catch((e) => log("gagal buka sesi: " + e.message)) },
-        { type: "separator" },
-        { label: "Profil & pemakaian", click: () => openProfileInWindow() },
-        { label: "Pilih folder kerja…", accelerator: "CmdOrCtrl+O", click: () => pickWorkspace().catch((e) => log("pilih folder gagal: " + (e && e.message))) },
-        { type: "separator" },
-        { label: "Periksa pembaruan…", click: () => checkUpdatesManual().catch((e) => log("periksa pembaruan gagal: " + (e && e.message))) },
-        { label: "Muat ulang", accelerator: "CmdOrCtrl+R", click: () => focusedSession && focusedSession.win && focusedSession.win.reload() },
-        { type: "separator" },
-        { label: "Tentang cfcode", click: () => showAbout() },
-        ...(process.platform === "darwin" ? [{ role: "hide" }] : []),
-        { role: "quit", label: "Keluar" },
-      ],
-    },
-    { label: "Edit", submenu: [{ role: "copy", label: "Salin" }, { role: "paste", label: "Tempel" }, { role: "selectAll", label: "Pilih semua" }] },
-  ]);
-  Menu.setApplicationMenu(menu);
+  const isMac = process.platform === "darwin";
+  const appItems = [
+    { label: "Jendela baru (sesi baru)", accelerator: "CmdOrCtrl+Shift+N", click: () => openSession(true).catch((e) => log("gagal buka sesi: " + e.message)) },
+    { type: "separator" },
+    { label: "Profil & pemakaian", click: () => openProfileInWindow() },
+    { label: "Pilih folder kerja…", accelerator: "CmdOrCtrl+O", click: () => pickWorkspace().catch((e) => log("pilih folder gagal: " + (e && e.message))) },
+    { type: "separator" },
+    { label: "Periksa pembaruan…", click: () => checkUpdatesManual().catch((e) => log("periksa pembaruan gagal: " + (e && e.message))) },
+    { type: "separator" },
+  ];
+  if (isMac) {
+    appItems.unshift({ role: "about", label: "Tentang cfcode" });
+  } else {
+    appItems.push({ label: "Tentang cfcode", click: () => showAbout() });
+  }
+  if (isMac) {
+    appItems.push(
+      { role: "hide", label: "Sembunyikan cfcode" },
+      { role: "hideOthers", label: "Sembunyikan yang lain" },
+      { role: "unhide", label: "Tampilkan semua" }
+    );
+  }
+  appItems.push({ type: "separator" }, { role: "quit", label: "Keluar" });
+
+  Menu.setApplicationMenu(
+    Menu.buildFromTemplate([
+      { label: "cfcode", submenu: appItems },
+      {
+        label: "Edit",
+        submenu: [
+          { role: "undo", label: "Urungkan" },
+          { role: "redo", label: "Ulangi" },
+          { type: "separator" },
+          { role: "cut", label: "Potong" },
+          { role: "copy", label: "Salin" },
+          { role: "paste", label: "Tempel" },
+          { role: "selectAll", label: "Pilih semua" },
+        ],
+      },
+      {
+        label: "Tampilan",
+        submenu: [
+          { role: "reload", label: "Muat ulang" },
+          { type: "separator" },
+          { role: "zoomIn", label: "Perbesar" },
+          { role: "zoomOut", label: "Perkecil" },
+          { role: "resetZoom", label: "Ukuran normal" },
+          { type: "separator" },
+          { role: "togglefullscreen", label: "Layar penuh" },
+        ],
+      },
+      {
+        label: "Bantuan",
+        submenu: [
+          { label: "Dokumentasi cfcode", click: () => shell.openExternal("https://cfrouter.com/#cfcode") },
+          { label: "Laporkan masalah", click: () => shell.openExternal("https://github.com/cfrouter/cfcode/issues") },
+        ],
+      },
+    ])
+  );
 }
 
 const gotLock = app.requestSingleInstanceLock();
@@ -1258,11 +1392,11 @@ if (!gotLock) {
       });
     }
     ipcMain.handle("cfcode:open-workspace", async (ev) => {
-      const sess = sessions.find((s) => s.win && s.win.webContents === ev.sender);
+      const sess = sessionForEvent(ev);
       return shell.openPath((sess && sess.workspace) || workspaceDir());
     });
     ipcMain.handle("cfcode:diagnostics", async (ev) => {
-      const sess = sessions.find((s) => s.win && s.win.webContents === ev.sender);
+      const sess = sessionForEvent(ev);
       if (!sess) return { app_version: app.getVersion(), server_status: "tidak ada sesi" };
       let serverVersion = "tidak diketahui";
       try { serverVersion = await readLocalServerVersion(sess); } catch (e) { serverVersion = "gagal diperiksa: " + e.message; }
@@ -1270,7 +1404,7 @@ if (!gotLock) {
       return { app_version: app.getVersion(), server_version: serverVersion, workspace: sess.workspace, server_status: running ? "berjalan" : "berhenti", log_path: mainLogFile() + " · " + serverLogPath() };
     });
     ipcMain.handle("cfcode:restart-server", async (ev) => {
-      const sess = sessions.find((s) => s.win && s.win.webContents === ev.sender);
+      const sess = sessionForEvent(ev);
       if (!sess) return { ok: false, error: "sesi tidak ditemukan" };
       try { const ok = await restartSession(sess, sess.workspace || workspaceDir()); return ok ? { ok: true } : { ok: false, error: "restart server lokal gagal—lihat log desktop" }; }
       catch (e) { return { ok: false, error: e.message || "restart gagal" }; }
@@ -1283,7 +1417,7 @@ if (!gotLock) {
     ipcMain.handle("cfcode:update-download", async () => downloadUpdateNow());
     ipcMain.handle("cfcode:update-install", async () => installUpdateNow());
     ipcMain.handle("cfcode:show-workspace", async (ev) => {
-      const sess = sessions.find((s) => s.win && s.win.webContents === ev.sender);
+      const sess = sessionForEvent(ev);
       shell.showItemInFolder((sess && sess.workspace) || workspaceDir());
     });
     const argDir = folderArg();
@@ -1307,6 +1441,10 @@ if (!gotLock) {
     }
   });
 
+  app.on("activate", () => {
+    if (!sessions.length) openSession().catch((e) => log("gagal buka sesi: " + (e && e.message)));
+    else showMainWindow();
+  });
   app.on("window-all-closed", () => app.quit());
   app.on("before-quit", () => {
     app.isQuitting = true;

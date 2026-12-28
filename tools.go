@@ -168,6 +168,14 @@ var fullAccess atomic.Bool
 func setFullAccess(v bool)    { fullAccess.Store(v) }
 func fullAccessEnabled() bool { return fullAccess.Load() }
 
+// planMode: mode rencana — agent hanya boleh memakai tool baca; tool yang
+// mengubah file/menjalankan perintah diblokir (dipaksa di approver, bukan cuma
+// di prompt).
+var planMode atomic.Bool
+
+func setPlanMode(v bool)    { planMode.Store(v) }
+func planModeEnabled() bool { return planMode.Load() }
+
 // workspaceRoot adalah direktori kerja proses cfcode; default semua path tool
 // dibatasi di dalamnya (path absolut luar, ~, dan symlink keluar ditolak).
 func workspaceRoot() string {

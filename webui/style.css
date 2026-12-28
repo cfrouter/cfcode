@@ -668,6 +668,7 @@ button.backend-chip:hover { background: var(--hover); }
 }
 .dock-pill:hover { background: var(--hover); color: var(--label-2); }
 .dock-pill.warn { color: var(--warn); }
+.dock-pill.active { color: var(--accent); background: var(--accent-soft); border-color: transparent; }
 .dock-dialog {
   position: absolute; left: 50%; bottom: calc(100% + 8px); transform: translateX(-50%);
   z-index: 30; min-width: 260px; max-width: min(420px, 92vw);
