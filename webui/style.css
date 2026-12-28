@@ -798,3 +798,9 @@ button.backend-chip:hover { background: var(--hover); }
 .approval pre.diff .d-del { color: var(--err); background: rgba(236,19,19,.10); }
 .approval pre.diff .d-hunk { color: var(--label-3); }
 .approval pre.diff .d-ctx { color: var(--label-2); }
+
+.mention-pop { position: absolute; left: 8px; right: 8px; bottom: calc(100% + 4px); z-index: 30; background: var(--bg-layer-3, var(--bg-layer-2)); border: 0.5px solid var(--border-l2); border-radius: var(--r-md, 10px); box-shadow: 0 10px 28px rgba(0,0,0,.28); padding: 4px; max-height: 260px; overflow: auto; }
+.mention-item { display: block; width: 100%; text-align: left; border: 0; background: transparent; color: var(--label-2); padding: 6px 9px; border-radius: 7px; font: 12px/1.4 var(--mono); cursor: pointer; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.mention-item:hover, .mention-item.active { background: var(--accent-soft); color: var(--label-1); }
+.shell-note { margin: 4px 0; padding: 8px 11px; border: 0.5px solid var(--border-l2); border-left: 2px solid var(--accent); border-radius: var(--r-sm, 8px); background: var(--code-bg, rgba(127,127,127,.08)); font: 11.5px/1.55 var(--mono); color: var(--label-2); white-space: pre-wrap; overflow-wrap: anywhere; max-height: 260px; overflow: auto; }
+.shell-note.err { border-left-color: var(--err); color: var(--err); }

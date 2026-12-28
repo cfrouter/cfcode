@@ -168,6 +168,7 @@
         </div>
 
         <div class="card">
+          <div class="mention-pop hidden" id="mentionPop" role="listbox" aria-label="Saran file"></div>
           <textarea id="input" rows="1" placeholder="Jelaskan apa yang ingin Anda buat" aria-label="Tulis pesan untuk cfcode"></textarea>
           <div class="card-row">
             <div class="tools">
@@ -196,6 +197,12 @@
           </span>
           <span class="dock-pill-wrap" id="usageWrap">
             <button class="dock-pill hidden" id="usagePill" type="button" aria-haspopup="dialog"></button>
+          </span>
+          <span class="dock-pill-wrap">
+            <button class="dock-pill" id="modePill" type="button" title="Mode izin (Shift+Tab): Tanya → Otomatis → Penuh">Tanya</button>
+          </span>
+          <span class="dock-pill-wrap">
+            <button class="dock-pill hidden" id="goalPill" type="button"></button>
           </span>
           <span class="dock-pill-wrap">
             <button class="dock-pill" id="planPill" type="button" aria-pressed="false" title="Mode rencana: agent hanya membaca dan menyusun rencana">Rencana</button>

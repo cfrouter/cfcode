@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -203,5 +204,82 @@ func TestPlanModeEndpointAndPrompt(t *testing.T) {
 	setPlanMode(false)
 	if p := systemPrompt(defaultConfig(), ws); strings.Contains(p, "MODE RENCANA AKTIF") {
 		t.Fatal("blok mode rencana masih ada setelah dimatikan")
+	}
+}
+
+func TestHandleFileIndex(t *testing.T) {
+	ws := withWorkspace(t)
+	if err := os.MkdirAll(filepath.Join(ws, "src"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(ws, "src", "app.go"), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(ws, "node_modules", "x"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(ws, "node_modules", "x", "index.js"), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	s := newWebServer(defaultConfig(), []string{"127.0.0.1:8717"})
+	rec := httptest.NewRecorder()
+	s.handleFileIndex(rec, httptest.NewRequest(http.MethodGet, "/api/files/index?q=app", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("kode %d: %s", rec.Code, rec.Body.String())
+	}
+	var out struct {
+		Files []string `json:"files"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, f := range out.Files {
+		if f == "src/app.go" {
+			found = true
+		}
+		if strings.Contains(f, "node_modules") {
+			t.Fatalf("node_modules harus dilewati: %v", out.Files)
+		}
+	}
+	if !found {
+		t.Fatalf("src/app.go tidak ditemukan: %v", out.Files)
+	}
+	rec = httptest.NewRecorder()
+	s.handleFileIndex(rec, httptest.NewRequest(http.MethodPost, "/api/files/index", nil))
+	if rec.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("POST harus 405, dapat %d", rec.Code)
+	}
+}
+
+func TestHandleShell(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("butuh shell unix")
+	}
+	_ = withWorkspace(t)
+	s := newWebServer(defaultConfig(), []string{"127.0.0.1:8717"})
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/api/shell", strings.NewReader(`{"command":"echo halo-shell"}`))
+	req.Header.Set("Content-Type", "application/json")
+	s.handleShell(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("kode %d: %s", rec.Code, rec.Body.String())
+	}
+	var out struct {
+		OK     bool   `json:"ok"`
+		Output string `json:"output"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+		t.Fatal(err)
+	}
+	if !out.OK || !strings.Contains(out.Output, "halo-shell") {
+		t.Fatalf("output shell salah: %+v", out)
+	}
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodPost, "/api/shell", strings.NewReader(`{"command":"  "}`))
+	req.Header.Set("Content-Type", "application/json")
+	s.handleShell(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("command kosong harus 400, dapat %d", rec.Code)
 	}
 }

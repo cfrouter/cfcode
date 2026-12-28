@@ -8,6 +8,7 @@ const els = {
   modelBtn: $('#modelBtn'), modelName: $('#modelName'), modelPop: $('#modelPop'),
   modelSearch: $('#modelSearch'), modelList: $('#modelList'),
   ctxMeter: $('#ctxMeter'), ctxMeterSettings: $('#ctxMeterSettings'), planPill: $('#planPill'),
+  modePill: $('#modePill'), goalPill: $('#goalPill'), mentionPop: $('#mentionPop'),
   activityPill: $('#activityPill'), usagePill: $('#usagePill'), dockDialog: $('#dockDialog'),
   sessions: $('#sessions'), sessionSearch: $('#sessionSearch'), wsName: $('#wsName'),
   projectRow: $('#projectRow'), projectName: $('#projectName'), wsRegion: $('#wsRegion'), searchToggle: $('#searchToggle'),
@@ -24,6 +25,7 @@ const els = {
 
 const state = {
   config: {}, models: [], sessions: [], busy: false, current: null, keyToastShown: false, planMode: false,
+  goal: null, goalTimer: null, goalTimer2: null, pendingShell: null, mention: { items: [], index: 0, start: -1 },
   authToastShown: false,
   aborting: false,
   activeSession: null, rpPath: '', rpTab: 'files', sbCollapsed: false, wsCollapsed: false,
@@ -431,7 +433,11 @@ async function handleSlashCommand(raw) {
     case 'help': {
       const list = ['/new — sesi baru', '/compact — ringkas konteks percakapan', '/context — status konteks',
         '/export — unduh sesi ini (.md)', '/prompt [nama] — daftar / pakai prompt tersimpan',
-        '/simpan <nama> <isi> — simpan prompt', '/model <id> — ganti model', '/help — daftar ini'];
+        '/simpan <nama> <isi> — simpan prompt', '/model <id> — ganti model',
+        '/init — buat AGENTS.md untuk proyek ini', '/status — status sesi & mode',
+        '/goal <objektif> — agent bekerja otomatis sampai selesai (/goal off = stop)',
+        '!perintah — jalankan shell, output dilampirkan ke pesan berikutnya',
+        '@nama-file — referensi file proyek (ada saran otomatis)', '/help — daftar ini'];
       if (state.pluginCommands.length) list.push('Plugin: ' + state.pluginCommands.map((n) => '/' + n).join(' · '));
       addSlashNote('Perintah:\n' + list.join('\n'));
       return true;
@@ -477,6 +483,31 @@ async function handleSlashCommand(raw) {
       toast('Prompt "' + arg + '" dimuat — tekan Enter untuk mengirim');
       return true;
     }
+    case 'init': {
+      send('Analisis proyek di workspace ini (baca README, manifest dependensi, dan beberapa file kunci). Lalu tulis file AGENTS.md di root workspace berisi panduan singkat untuk agent berikutnya: ringkasan proyek, cara build & test, konvensi kode, dan hal yang harus dihindari. Gunakan write_file untuk menulis AGENTS.md.');
+      return true;
+    }
+    case 'status': {
+      const c = state.config || {};
+      const lines = [
+        'model: ' + (c.model || '-'),
+        'versi: ' + (c.version || '-'),
+        'workspace: ' + (c.workspace || '-'),
+        'mode izin: ' + permModeOf(c),
+        'mode rencana: ' + (state.planMode ? 'aktif' : 'nonaktif'),
+        'konteks: ~' + fmtExact((state.live.ctx && state.live.ctx.tokens) || 0) + ' / ' + fmtExact((state.live.ctx && state.live.ctx.limit) || 0),
+        'goal: ' + (state.goal ? state.goal.text : '-'),
+      ];
+      addSlashNote(lines.join('\n'));
+      return true;
+    }
+    case 'goal': {
+      if (!arg || /^(off|stop|batal|selesai)$/i.test(arg)) { stopGoal(); return true; }
+      addSlashNote('Goal: ' + arg);
+      startGoal(arg);
+      send('[GOAL] ' + arg + '\n\nKerjakan goal ini sampai tuntas langkah demi langkah. Jika goal sudah selesai, tulis GOAL SELESAI di akhir jawaban.');
+      return true;
+    }
     case 'simpan': case 'save': {
       const pm = arg.match(/^([a-zA-Z0-9_-]{1,32})\s+([\s\S]+)$/);
       if (!pm) { toast('Format: /simpan <nama> <isi prompt>'); return true; }
@@ -490,9 +521,179 @@ async function handleSlashCommand(raw) {
   return false;
 }
 
+/* ---------- Step-Code style: !cmd, @file, /goal, mode izin ---------- */
+function permModeOf(cfg) {
+  if (cfg && cfg.full_access) return 'penuh';
+  if (cfg && cfg.auto_approve) return 'otomatis';
+  return 'tanya';
+}
+function renderPermPill() {
+  if (!els.modePill) return;
+  const m = permModeOf(state.config);
+  els.modePill.textContent = m === 'penuh' ? 'Penuh' : m === 'otomatis' ? 'Otomatis' : 'Tanya';
+  els.modePill.classList.toggle('active', m !== 'tanya');
+}
+async function cyclePermMode() {
+  const cur = permModeOf(state.config);
+  const next = cur === 'tanya' ? 'otomatis' : cur === 'otomatis' ? 'penuh' : 'tanya';
+  const patch = next === 'penuh' ? { auto_approve: true, full_access: true }
+    : next === 'otomatis' ? { auto_approve: true, full_access: false }
+      : { auto_approve: false, full_access: false };
+  const ok = await saveConfig(patch);
+  renderPermPill();
+  if (ok) toast('Mode izin: ' + (next === 'penuh' ? 'Penuh (akses penuh + auto-approve)' : next === 'otomatis' ? 'Otomatis (auto-approve)' : 'Tanya (konfirmasi tiap aksi)'));
+}
+
+async function runShellShortcut(raw) {
+  const cmd = String(raw || '').replace(/^!/, '').trim();
+  if (!cmd) { toast('Format: !perintah'); return; }
+  if (state.busy) { toast('Masih ada permintaan berjalan — tunggu selesai'); return; }
+  showEmpty(false);
+  addUser('!' + cmd);
+  let out = '';
+  let ok = false;
+  try {
+    const r = await fetch('/api/shell', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ command: cmd }) });
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(j.error || ('HTTP ' + r.status));
+    out = String(j.output || '');
+    ok = !!j.ok;
+  } catch (e) { out = 'Gagal menjalankan: ' + (e.message || e); }
+  const pre = document.createElement('pre');
+  pre.className = 'shell-note' + (ok ? '' : ' err');
+  pre.textContent = '$ ' + cmd + '\n' + (out || '(tanpa output)');
+  els.thread.appendChild(pre);
+  scrollBottom();
+  state.pendingShell = { command: cmd, output: out };
+  if (!ok) toast('Perintah gagal — output tetap dilampirkan ke pesan berikutnya');
+}
+
+async function expandContextForSend(text) {
+  let apiText = text;
+  if (state.pendingShell) {
+    const sh = state.pendingShell;
+    state.pendingShell = null;
+    const out = sh.output.length > 40000 ? sh.output.slice(0, 40000) + '\n… (dipotong)' : sh.output;
+    apiText = 'Hasil perintah shell `!' + sh.command + '`:\n```\n' + out + '\n```\n\n' + apiText;
+  }
+  const refs = [];
+  const re = /(^|\s)@([A-Za-z0-9_./-]+)/g;
+  let m;
+  while ((m = re.exec(text)) && refs.length < 3) {
+    const p = m[2];
+    if (!refs.includes(p)) refs.push(p);
+  }
+  let prefix = '';
+  for (const p of refs) {
+    try {
+      const r = await fetch('/api/file?path=' + encodeURIComponent(p));
+      const j = await r.json().catch(() => ({}));
+      if (!r.ok) continue;
+      let c = String(j.content || '');
+      if (c.length > 12000) c = c.slice(0, 12000) + '\n… (dipotong)';
+      prefix += 'Referensi file @' + p + ':\n```\n' + c + '\n```\n\n';
+    } catch (_) {}
+  }
+  return prefix + apiText;
+}
+
+/* ---------- @file autocomplete ---------- */
+function hideMention() {
+  if (els.mentionPop) els.mentionPop.classList.add('hidden');
+  state.mention = { items: [], index: 0, start: -1 };
+}
+function renderMention() {
+  if (!els.mentionPop) return;
+  const mm = state.mention;
+  els.mentionPop.innerHTML = '';
+  mm.items.forEach((p, i) => {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = 'mention-item' + (i === mm.index ? ' active' : '');
+    b.textContent = p;
+    b.onmousedown = (e) => { e.preventDefault(); pickMention(p); };
+    els.mentionPop.appendChild(b);
+  });
+  els.mentionPop.classList.toggle('hidden', !mm.items.length);
+}
+let mentionTimer = null;
+function checkMention() {
+  const el = els.input;
+  const pos = el.selectionStart || 0;
+  const before = el.value.slice(0, pos);
+  const m = before.match(/(^|\s)@([A-Za-z0-9_./-]*)$/);
+  if (!m) { hideMention(); return; }
+  const q = m[2];
+  const start = pos - q.length - 1;
+  clearTimeout(mentionTimer);
+  mentionTimer = setTimeout(async () => {
+    try {
+      const r = await fetch('/api/files/index?q=' + encodeURIComponent(q));
+      const j = await r.json().catch(() => ({}));
+      if (!r.ok) return;
+      state.mention = { items: (j.files || []).slice(0, 8), index: 0, start };
+      renderMention();
+    } catch (_) {}
+  }, 140);
+}
+function pickMention(p) {
+  const el = els.input;
+  const pos = el.selectionStart || 0;
+  const start = state.mention.start >= 0 ? state.mention.start : pos;
+  el.value = el.value.slice(0, start) + '@' + p + ' ' + el.value.slice(pos);
+  const caret = start + p.length + 2;
+  el.setSelectionRange(caret, caret);
+  hideMention();
+  autoGrow();
+  el.focus();
+}
+
+/* ---------- /goal: objektif berjalan otomatis ---------- */
+const GOAL_DONE_RE = /GOAL\s*SELESAI/i;
+function renderGoalPill() {
+  if (!els.goalPill) return;
+  if (!state.goal) { els.goalPill.classList.add('hidden'); return; }
+  const secs = Math.max(0, Math.floor((Date.now() - state.goal.startedAt) / 1000));
+  const mm = String(Math.floor(secs / 60)).padStart(2, '0');
+  const ss = String(secs % 60).padStart(2, '0');
+  els.goalPill.textContent = 'Goal ' + mm + ':' + ss + ' · putaran ' + state.goal.turns;
+  els.goalPill.classList.remove('hidden');
+  els.goalPill.classList.add('active');
+  els.goalPill.title = 'Goal aktif: ' + state.goal.text.slice(0, 120) + ' — klik untuk berhenti';
+}
+function startGoal(text) {
+  stopGoal(true);
+  state.goal = { text, startedAt: Date.now(), turns: 1 };
+  renderGoalPill();
+  state.goalTimer = setInterval(renderGoalPill, 1000);
+  toast('Goal aktif — agent bekerja otomatis sampai menulis GOAL SELESAI');
+}
+function stopGoal(silent) {
+  if (state.goalTimer) { clearInterval(state.goalTimer); state.goalTimer = null; }
+  if (state.goalTimer2) { clearTimeout(state.goalTimer2); state.goalTimer2 = null; }
+  const had = !!state.goal;
+  state.goal = null;
+  renderGoalPill();
+  if (had && !silent) toast('Goal dihentikan');
+}
+function maybeContinueGoal(ctx) {
+  if (!state.goal) return;
+  const txt = (ctx && ctx.bubble ? ctx.bubble.innerText : '') || '';
+  const failed = ctx && ctx.bubble && ctx.bubble.querySelector('.err-note');
+  if (GOAL_DONE_RE.test(txt)) { toast('Goal selesai'); stopGoal(true); return; }
+  if (failed) { stopGoal(true); return; }
+  if (state.goal.turns >= 12) { toast('Goal berhenti otomatis setelah 12 putaran'); stopGoal(true); return; }
+  state.goal.turns += 1;
+  renderGoalPill();
+  state.goalTimer2 = setTimeout(() => {
+    if (state.goal && !state.busy) send('Lanjutkan goal: ' + state.goal.text + '\n\nLanjutkan dari langkah terakhir. Jika goal sudah tuntas, tulis GOAL SELESAI di akhir jawaban.');
+  }, 1200);
+}
+
 async function send(text) {
   text = (text || '').trim();
   if (!text) return;
+  if (text.startsWith('!')) { await runShellShortcut(text); return; }
   if (text.startsWith('/') && await handleSlashCommand(text)) return;
   if (state.busy) return;
   // Minta izin notifikasi desktop sekali (butuh gesture user = pengiriman pesan).
@@ -529,11 +730,12 @@ async function send(text) {
   state.live.stepStart = ctx.stepStart;
   setRunning(ctx, 'Menganalisis permintaan');
 
+  const apiText = await expandContextForSend(text);
   try {
     const res = await fetch('/api/chat', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ text, backends: Array.from(state.selected) }),
+      body: JSON.stringify({ text: apiText, backends: Array.from(state.selected) }),
     });
     if (!res.ok) {
       if (res.status === 409 && state.busyFromServer) {
@@ -588,6 +790,7 @@ async function send(text) {
     loadConfig();
     loadSessions();
     if (state.rpTab === 'output') loadTerminals();
+    maybeContinueGoal(ctx);
   }
 }
 
@@ -597,6 +800,7 @@ async function abortTurn() {
   try {
     const r = await fetch('/api/abort', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
     if (!r.ok) { state.aborting = false; toast('Gagal mengirim permintaan berhenti'); return; }
+    if (state.goal) stopGoal(true);
     toast('Menghentikan…');
   } catch (_) { state.aborting = false; toast('Gagal mengirim permintaan berhenti'); }
 }
@@ -1229,6 +1433,7 @@ async function loadConfig() {
     const c = await cfgResp.json();
     state.config = c;
     state.planMode = !!c.plan_mode;
+    renderPermPill();
     if (els.planPill) {
       els.planPill.classList.toggle('active', state.planMode);
       els.planPill.setAttribute('aria-pressed', state.planMode ? 'true' : 'false');
@@ -1614,6 +1819,8 @@ if (els.burger) els.burger.setAttribute('aria-expanded', 'false');
 try { applySidebar(localStorage.getItem(SB_KEY) === '1'); } catch (_) { applySidebar(false); }
 setSidebarA11y();
 if ($('#brandBtn')) $('#brandBtn').onclick = () => $('#newChat').click();
+if (els.modePill) els.modePill.onclick = () => { cyclePermMode(); };
+if (els.goalPill) els.goalPill.onclick = () => { stopGoal(); };
 if (els.planPill) els.planPill.onclick = async () => {
   const next = !state.planMode;
   try {
@@ -1676,6 +1883,7 @@ if (els.moreBtn) els.moreBtn.onclick = (e) => {
 
 /* ---------- new chat ---------- */
 $('#newChat').onclick = async () => {
+  stopGoal(true);
   if (state.busy) {
     toast('Menghentikan permintaan lalu membuka sesi baru…');
     await abortAndWaitIdle();
@@ -1822,8 +2030,16 @@ function autoGrow() {
   // Tinggi minimum 52px untuk kotak input komposer.
   els.input.style.height = Math.min(Math.max(els.input.scrollHeight, 52), 160) + 'px';
 }
-els.input.addEventListener('input', autoGrow);
+els.input.addEventListener('input', () => { autoGrow(); checkMention(); });
 els.input.addEventListener('keydown', (e) => {
+  if (state.mention && state.mention.items && state.mention.items.length) {
+    const mm = state.mention;
+    if (e.key === 'ArrowDown') { e.preventDefault(); mm.index = (mm.index + 1) % mm.items.length; renderMention(); return; }
+    if (e.key === 'ArrowUp') { e.preventDefault(); mm.index = (mm.index - 1 + mm.items.length) % mm.items.length; renderMention(); return; }
+    if (e.key === 'Tab' || e.key === 'Enter') { e.preventDefault(); pickMention(mm.items[mm.index] || mm.items[0]); return; }
+    if (e.key === 'Escape') { e.preventDefault(); hideMention(); return; }
+  }
+  if (e.key === 'Tab' && e.shiftKey) { e.preventDefault(); cyclePermMode(); return; }
   if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); send(els.input.value); }
 });
 els.send.onclick = () => (state.busy ? abortTurn() : send(els.input.value));

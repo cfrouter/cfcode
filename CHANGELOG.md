@@ -2,6 +2,15 @@
 
 Format mengikuti [Keep a Changelog](https://keepachangelog.com/id/1.1.0/).
 
+## [v0.2.3] — 2026-12-28
+
+### Ditambahkan (dipengaruhi Step-Code)
+- `!perintah` di komposer: menjalankan shell langsung (`POST /api/shell`) dan melampirkan output-nya ke pesan berikutnya.
+- `@file` mention dengan saran otomatis (`GET /api/files/index`) — maks 3 file, 12 KB per file, isi file diekspansi ke prompt.
+- `/goal <objektif>`: agent bekerja otomatis lintas putaran sampai menulis `GOAL SELESAI` (maks 12 putaran, bisa dihentikan; pill timer live di dock).
+- Mode izin 3 tingkat ala Step-Code: Tanya → Otomatis → Penuh, diputar lewat Shift+Tab atau pill mode di dock.
+- `/init` (menulis AGENTS.md untuk proyek) dan `/status` (ringkasan model, versi, workspace, mode, konteks, goal).
+
 ## [v0.2.2] — 2026-12-28
 
 ### Ditambahkan

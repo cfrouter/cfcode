@@ -547,6 +547,84 @@ func (s *webServer) handlePlanMode(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"ok": true, "enabled": planModeEnabled()})
 }
 
+// handleShell menjalankan perintah shell atas permintaan user langsung (prefix
+// "!" di komposer Web UI) — tanpa approval karena user yang mengetik sendiri.
+// Output dibatasi 128 KB untuk keperluan tampilan.
+func (s *webServer) handleShell(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, 405, map[string]any{"error": "metode tidak didukung — gunakan POST"})
+		return
+	}
+	var body struct {
+		Command string `json:"command"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&body); err != nil {
+		writeJSON(w, 400, map[string]any{"error": "body JSON tidak valid"})
+		return
+	}
+	cmd := strings.TrimSpace(body.Command)
+	if cmd == "" {
+		writeJSON(w, 400, map[string]any{"error": "command kosong"})
+		return
+	}
+	out := toolRunCommandCtx(r.Context(), map[string]any{"command": cmd, "timeout_s": 60})
+	const maxShow = 128 << 10
+	if len(out) > maxShow {
+		out = out[:maxShow] + "\n… (output dipotong)"
+	}
+	writeJSON(w, 200, map[string]any{"ok": !strings.HasPrefix(out, "error:"), "command": cmd, "output": out})
+}
+
+// handleFileIndex mendaftar file workspace untuk autocomplete "@" di komposer.
+func (s *webServer) handleFileIndex(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeJSON(w, 405, map[string]any{"error": "metode tidak didukung — gunakan GET"})
+		return
+	}
+	q := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("q")))
+	root := workspaceRoot()
+	var out []string
+	seen := 0
+	_ = filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+		if err != nil || d == nil {
+			return nil
+		}
+		if d.IsDir() {
+			name := d.Name()
+			if p != root && (strings.HasPrefix(name, ".") || name == "node_modules" || name == "vendor" || name == "dist" || name == "build") {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		seen++
+		if seen > 20000 {
+			return fs.SkipAll
+		}
+		rel, rerr := filepath.Rel(root, p)
+		if rerr != nil {
+			return nil
+		}
+		rel = filepath.ToSlash(rel)
+		if q == "" || strings.Contains(strings.ToLower(rel), q) {
+			out = append(out, rel)
+		}
+		return nil
+	})
+	sort.Slice(out, func(i, j int) bool {
+		if len(out[i]) != len(out[j]) {
+			return len(out[i]) < len(out[j])
+		}
+		return out[i] < out[j]
+	})
+	if len(out) > 30 {
+		out = out[:30]
+	}
+	if out == nil {
+		out = []string{}
+	}
+	writeJSON(w, 200, map[string]any{"files": out})
+}
+
 func (s *webServer) handleApprove(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeJSON(w, 405, map[string]any{"error": "metode tidak didukung — gunakan POST"})
@@ -1856,6 +1934,8 @@ func serveWeb(cfg Config, addr string) error {
 	mux.HandleFunc("/api/compact", s.handleCompact)
 	mux.HandleFunc("/api/connectors/active", s.handleConnectorsActive)
 	mux.HandleFunc("/api/plan-mode", s.handlePlanMode)
+	mux.HandleFunc("/api/shell", s.handleShell)
+	mux.HandleFunc("/api/files/index", s.handleFileIndex)
 	mux.HandleFunc("/api/sessions/delete", s.handleSessionDelete)
 	mux.HandleFunc("/api/sessions/rename", s.handleSessionRename)
 	mux.HandleFunc("/api/sessions/export", s.handleSessionExport)
