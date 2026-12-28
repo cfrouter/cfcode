@@ -8,6 +8,14 @@ Format mengikuti [Keep a Changelog](https://keepachangelog.com/id/1.1.0/).
 - Perbaiki teks modal Profil yang keluar dari kotak (masked key, tautan alasan, nama model, path diagnostik) pada layar sempit atau teks panjang: semua baris kini boleh membungkus dan menyusut di dalam kartu.
 - Perbaiki footer modal Profil (tombol Periksa pembaruan / Buka folder workspace / Tampilkan di folder / Segarkan / Tutup) yang keluar dari kartu di layar sempit: tombol kini dikelompokkan dan boleh turun baris.
 - Wordmark `cfcode` mengikuti wordmark `cfrouter`: huruf sans medium lowercase dengan tracking rapat dan kotak ember kecil di baseline — diterapkan pada sidebar Web UI, splash desktop, dan judul section cfcode di landing cfrouter.com.
+- Desktop: server lokal tidak lagi tertinggal berjalan setelah jendela ditutup atau aplikasi keluar saat restart server/pindah folder/pemulihan berjalan.
+- Desktop: posisi jendela yang tersimpan di monitor yang sudah dicabut atau di luar layar dipusatkan ke layar utama (jendela tidak lagi terbuka tak terlihat).
+- Desktop: pilihan folder kerja saat restart berjalan kini antre dan diterapkan; `workspace.json` hanya ditulis bila server benar-benar pindah folder.
+- Desktop: pemulihan server otomatis mencoba ulang hingga 3 kali dengan jeda bertambah, lalu menampilkan pesan gagal yang jelas.
+- Desktop: jendela memuat ulang sendiri bila proses render mati atau UI gagal dimuat.
+- Desktop: installer yang sudah terunduh dan terverifikasi dipakai ulang saat memeriksa pembaruan (tidak mengunduh ulang); kegagalan membuka installer kini dilaporkan, bukan diam.
+- Desktop: membuka `cfcode-desktop <folder>` saat aplikasi sudah berjalan memakai folder itu untuk sesi aktif.
+- Desktop: dua jendela kini saling melihat perubahan pengaturan dari `config.json` tanpa perlu restart.
 
 ## [v0.2.1] — 2026-12-28
 

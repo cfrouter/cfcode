@@ -68,10 +68,12 @@ jobs:
           node --check webui/app.js
           node --check webui/sw.js
           node --check desktop/main.js
+          node --check desktop/preload.js
           node --check desktop/updater-integrity.js
+          node --check desktop/window-bounds.js
           node --check scripts/e2e_webui_regression.test.js
           node --check scripts/e2e_web.mjs
-          node --test desktop/updater-integrity.test.js
+          node --test desktop/updater-integrity.test.js desktop/window-bounds.test.js
 
   e2e:
     runs-on: ubuntu-latest

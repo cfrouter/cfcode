@@ -41,6 +41,31 @@ function manualAssetName() {
   return "cfcode-setup-windows-x64.exe";
 }
 
+// releaseBase / downloadTarget / existingVerifiedDownload: satu sumber untuk
+// URL rilis dan lokasi file unduhan supaya check ulang bisa memakai installer
+// yang sudah terunduh & terverifikasi (tidak mengunduh ulang 100 MB).
+function releaseBase(version) {
+  return `https://github.com/cfrouter/cfcode/releases/download/v${version}`;
+}
+
+function downloadTarget(version, fileName) {
+  return path.join(app.getPath("downloads"), "cfcode-updates", `cfcode-${version}-${fileName}`);
+}
+
+async function existingVerifiedDownload(version, fileName) {
+  const target = downloadTarget(version, fileName);
+  try {
+    if (!fs.statSync(target).isFile()) return "";
+  } catch (_) {
+    return "";
+  }
+  const sums = await fetchText(`${releaseBase(version)}/SHA256SUMS`);
+  const signature = await fetchBuffer(`${releaseBase(version)}/SHA256SUMS.sig`);
+  const expected = verifySignedChecksumManifest(sums, signature, fileName);
+  const actual = await sha256File(target);
+  return actual === expected ? target : "";
+}
+
 async function checkManualRelease() {
   setUpdateState({ status: "checking", message: "" });
   try {
@@ -57,6 +82,21 @@ async function checkManualRelease() {
       return;
     }
     const name = manualAssetName();
+    const url = `${releaseBase(latest)}/${name}`;
+    let existing = "";
+    try { existing = await existingVerifiedDownload(latest, name); } catch (_) { existing = ""; }
+    if (existing) {
+      setUpdateState({
+        status: "manual-downloaded",
+        version: latest,
+        percent: 100,
+        fileName: name,
+        path: existing,
+        message: "",
+        url,
+      });
+      return;
+    }
     setUpdateState({
       status: "manual-available",
       version: latest,
@@ -64,7 +104,7 @@ async function checkManualRelease() {
       fileName: name,
       path: "",
       message: "",
-      url: `https://github.com/cfrouter/cfcode/releases/download/v${latest}/${name}`,
+      url,
     });
   } catch (e) {
     setUpdateState({ status: "error", message: "Gagal memeriksa pembaruan: " + (e && e.message) });
@@ -153,14 +193,14 @@ async function downloadManualUpdate() {
   }
   const dir = path.join(app.getPath("downloads"), "cfcode-updates");
   try { fs.mkdirSync(dir, { recursive: true }); } catch (_) {}
-  const target = path.join(dir, `cfcode-${updateState.version}-${updateState.fileName}`);
+  const target = downloadTarget(updateState.version, updateState.fileName);
   const part = target + ".part";
   setUpdateState({ status: "downloading", percent: 0, message: "" });
   try {
     // Signature Ed25519 wajib diverifikasi sebelum checksum dipakai sebagai trust.
-    const releaseBase = `https://github.com/cfrouter/cfcode/releases/download/v${updateState.version}`;
-    const sums = await fetchText(`${releaseBase}/SHA256SUMS`);
-    const signature = await fetchBuffer(`${releaseBase}/SHA256SUMS.sig`);
+    const base = releaseBase(updateState.version);
+    const sums = await fetchText(`${base}/SHA256SUMS`);
+    const signature = await fetchBuffer(`${base}/SHA256SUMS.sig`);
     const expected = verifySignedChecksumManifest(sums, signature, updateState.fileName);
 
     await new Promise((resolve, reject) => {
@@ -272,14 +312,25 @@ async function downloadUpdateNow() {
   return updateState;
 }
 
-function installUpdateNow() {
+async function installUpdateNow() {
   if (updateState.status === "downloaded") {
     app.isQuitting = true;
+    quittingForUpdate = true;
     autoUpdater.quitAndInstall();
     return true;
   }
   if (updateState.status === "manual-downloaded" && updateState.path) {
-    shell.openPath(updateState.path);
+    if (!fs.existsSync(updateState.path)) {
+      setUpdateState({ status: "manual-available", path: "", percent: 0, message: "File installer tidak ditemukan — unduh ulang." });
+      return false;
+    }
+    // shell.openPath mengembalikan string error ("" = sukses).
+    const err = await shell.openPath(updateState.path);
+    if (err) {
+      log("gagal membuka installer: " + err);
+      setUpdateState({ status: "manual-downloaded", message: "Gagal membuka installer: " + err });
+      return false;
+    }
     return true;
   }
   return false;
@@ -295,8 +346,9 @@ function setupUpdater() {
 }
 
 // cfcode desktop — Electron shell untuk cfcode (server lokal Go + Web UI).
-const { app, BrowserWindow, Menu, dialog, shell, session, nativeTheme, ipcMain } = require("electron");
+const { app, BrowserWindow, Menu, dialog, shell, session, nativeTheme, ipcMain, screen } = require("electron");
 const { autoUpdater } = require("electron-updater");
+const { resolveWindowBounds } = require("./window-bounds");
 const { spawn } = require("child_process");
 const crypto = require("crypto");
 const path = require("path");
@@ -316,6 +368,12 @@ let connectorOwner = null;
 let splash = null;
 let updaterWired = false;
 let shuttingDown = false;
+let quitDone = false;
+let quittingForUpdate = false;
+const MAX_RECOVERY_ATTEMPTS = 3;
+// Semua proses `cfcode web` yang pernah di-spawn (termasuk yang lahir dari
+// restart/pemulihan) supaya saat app keluar tidak ada yang tertinggal.
+const liveProcs = new Set();
 
 function dialogParent() {
   if (focusedSession && focusedSession.win && !focusedSession.win.isDestroyed()) return focusedSession.win;
@@ -521,12 +579,26 @@ function folderArg() {
 function windowStateFile() {
   return path.join(app.getPath("userData"), "window.json");
 }
-function loadWindowState() {
+// displayWorkAreas: workArea semua layar, display utama lebih dulu. Dipakai
+// untuk memvalidasi posisi jendela tersimpan (monitor bisa dicabut/berubah).
+function displayWorkAreas() {
   try {
-    const s = JSON.parse(fs.readFileSync(windowStateFile(), "utf8"));
-    if (Number.isFinite(s.width) && Number.isFinite(s.height) && s.width >= 400 && s.height >= 300) return s;
+    const primary = screen.getPrimaryDisplay();
+    const all = screen.getAllDisplays();
+    const rest = all.filter((d) => !primary || d.id !== primary.id);
+    return [primary, ...rest].filter(Boolean).map((d) => ({ workArea: d.workArea }));
+  } catch (_) {
+    return [];
+  }
+}
+
+function loadWindowState() {
+  let saved = {};
+  try {
+    saved = JSON.parse(fs.readFileSync(windowStateFile(), "utf8")) || {};
   } catch (_) {}
-  return { width: 1280, height: 860 };
+  const bounds = resolveWindowBounds(saved, displayWorkAreas());
+  return { ...bounds, maximized: !!saved.maximized };
 }
 function saveWindowState(win) {
   if (!win || win.isDestroyed()) return;
@@ -576,6 +648,7 @@ async function stopServerProc(proc, expectedStop = true) {
 
 // spawnServer menjalankan satu proses `cfcode web` di workspace tertentu.
 async function spawnServer(ws, preferSavedPort, connectorsEnabled = false) {
+  if (shuttingDown) throw new Error("aplikasi sedang keluar");
   const port = await pickPort(preferSavedPort);
   const token = crypto.randomBytes(24).toString("hex");
   const nonce = crypto.randomBytes(16).toString("hex");
@@ -593,7 +666,10 @@ async function spawnServer(ws, preferSavedPort, connectorsEnabled = false) {
   } finally {
     try { fs.closeSync(fd); } catch (_) {}
   }
-  const sess = { proc, port, token, nonce, origin: `http://127.0.0.1:${port}`, workspace: ws, win: null, preferSaved: !!preferSavedPort };
+  const sess = { proc, port, token, nonce, origin: `http://127.0.0.1:${port}`, workspace: ws, win: null, preferSaved: !!preferSavedPort, closed: false, recoveryFailures: 0 };
+  liveProcs.add(proc);
+  proc.once("exit", () => liveProcs.delete(proc));
+  proc.once("error", () => liveProcs.delete(proc));
   proc.expectedStop = true;
   let failStart;
   const startFailed = new Promise((_, reject) => { failStart = reject; });
@@ -611,20 +687,11 @@ async function spawnServer(ws, preferSavedPort, connectorsEnabled = false) {
     }
     if (shuttingDown) return;
     log("server sesi berhenti tak terduga (exit " + code + ")");
+    if (sess.closed) return;
     if (sess.win && !sess.win.isDestroyed()) {
       sess.serverStopped = true;
       try { sess.win.webContents.send("cfcode:server-status", { status: "stopped", code, message: "Server lokal berhenti" }); } catch (_) {}
-      if (sess.recoveryTimer) clearTimeout(sess.recoveryTimer);
-      sess.recoveryTimer = setTimeout(async () => {
-        sess.recoveryTimer = null;
-        if (shuttingDown || sess.proc !== proc || !sess.serverStopped) return;
-        if (!sess.win || sess.win.isDestroyed()) return;
-        if (await restartSession(sess, sess.workspace)) {
-          sess.serverStopped = false;
-          try { sess.win.webContents.send("cfcode:server-status", { status: "recovered", message: "Server lokal tersambung kembali" }); } catch (_) {}
-        }
-      }, 900);
-      if (sess.recoveryTimer.unref) sess.recoveryTimer.unref();
+      scheduleRecovery(sess, proc, 900);
     } else if (sessions.length <= 1) {
       app.quit();
     }
@@ -639,24 +706,70 @@ async function spawnServer(ws, preferSavedPort, connectorsEnabled = false) {
   return sess;
 }
 
+// scheduleRecovery: buang waktu sebentar lalu coba hidupkan server sesi yang
+// crash; gagal → coba lagi (maks MAX_RECOVERY_ATTEMPTS) dengan jeda bertambah.
+function scheduleRecovery(sess, proc, delayMs) {
+  if (sess.recoveryTimer) clearTimeout(sess.recoveryTimer);
+  sess.recoveryTimer = setTimeout(async () => {
+    sess.recoveryTimer = null;
+    if (shuttingDown || sess.closed || sess.proc !== proc || !sess.serverStopped) return;
+    if (!sess.win || sess.win.isDestroyed()) return;
+    if (await restartSession(sess, sess.workspace)) {
+      sess.serverStopped = false;
+      sess.recoveryFailures = 0;
+      try { sess.win.webContents.send("cfcode:server-status", { status: "recovered", message: "Server lokal tersambung kembali" }); } catch (_) {}
+      return;
+    }
+    if (shuttingDown || sess.closed || !sess.win || sess.win.isDestroyed()) return;
+    sess.recoveryFailures = (sess.recoveryFailures || 0) + 1;
+    if (sess.recoveryFailures <= MAX_RECOVERY_ATTEMPTS) {
+      const msg = `Server lokal berhenti — mencoba menyambungkan kembali (${sess.recoveryFailures}/${MAX_RECOVERY_ATTEMPTS})…`;
+      try { sess.win.webContents.send("cfcode:server-status", { status: "stopped", message: msg }); } catch (_) {}
+      scheduleRecovery(sess, proc, 1500 * sess.recoveryFailures);
+      return;
+    }
+    try {
+      sess.win.webContents.send("cfcode:server-status", { status: "failed", message: "Server lokal gagal dijalankan ulang — buka Profil lalu pilih Restart server lokal." });
+    } catch (_) {}
+  }, delayMs);
+  if (sess.recoveryTimer.unref) sess.recoveryTimer.unref();
+}
+
 // restartSession: ganti server satu sesi (workspace sama / baru). Pemanggil
-// bersamaan (timer recovery vs tombol Restart vs pilih folder) berbagi promise
-// yang sama supaya tidak pernah ada dua server hidup untuk satu sesi.
+// bersamaan untuk workspace yang SAMA berbagi promise (tidak pernah dua server
+// hidup untuk satu sesi); permintaan dengan workspace berbeda antre sesudahnya.
 function restartSession(sess, ws) {
-  if (sess._restartPromise) return sess._restartPromise;
-  sess._restartPromise = doRestartSession(sess, ws).finally(() => { sess._restartPromise = null; });
+  if (sess._restartPromise) {
+    if (sess._restartWs === ws) return sess._restartPromise;
+    return sess._restartPromise.catch(() => false).then(() => restartSession(sess, ws));
+  }
+  sess._restartWs = ws;
+  sess._restartPromise = doRestartSession(sess, ws).finally(() => {
+    sess._restartPromise = null;
+    sess._restartWs = null;
+  });
   return sess._restartPromise;
 }
 
 async function doRestartSession(sess, ws) {
+  if (sess.closed || shuttingDown) return false;
   try {
     if (sess.proc && sess.proc.exitCode === null && sess.proc.signalCode === null) await stopServerProc(sess.proc);
+    if (sess.closed || shuttingDown) return false;
     let next;
     try {
       next = await spawnServer(ws, !!sess.preferSaved, sess === connectorOwner);
     } catch (err) {
       log("restart sesi gagal: " + (err && err.message));
+      if (sess.closed || shuttingDown) return false;
       next = await spawnServer(ws, !!sess.preferSaved, sess === connectorOwner);
+    }
+    // Jendela bisa ditutup / app keluar saat restart masih berjalan: server
+    // pengganti tidak boleh tertinggal sebagai proses yatim.
+    if (sess.closed || shuttingDown || !sess.win || sess.win.isDestroyed()) {
+      log("restart dibatalkan: sesi sudah ditutup, server pengganti dihentikan");
+      await stopServerProc(next.proc, true);
+      return false;
     }
     // Objek `next` dipegang listener exit proses baru: ikat ke jendela yang
     // sama supaya crash berikutnya tetap bisa recovery (bukan app.quit).
@@ -669,7 +782,8 @@ async function doRestartSession(sess, ws) {
     sess.origin = next.origin;
     sess.workspace = ws;
     sess.serverStopped = false;
-    if (sess.win && !sess.win.isDestroyed()) sess.win.loadURL(`${sess.origin}/?n=${sess.nonce}`);
+    sess.recoveryFailures = 0;
+    sess.win.loadURL(`${sess.origin}/?n=${sess.nonce}`).catch(() => {});
     return true;
   } catch (err) {
     log("restart sesi gagal total: " + (err && err.message));
@@ -687,6 +801,7 @@ async function pickWorkspace() {
   try {
     const res = await dialog.showOpenDialog(dialogParent(), { properties: ["openDirectory", "createDirectory"] });
     if (res.canceled || !res.filePaths.length) return;
+    if (sess.closed) return;
     const chosen = res.filePaths[0];
     if (!ensureWritableDir(chosen)) {
       log("folder kerja tidak bisa ditulis: " + chosen);
@@ -699,11 +814,14 @@ async function pickWorkspace() {
       return;
     }
     const prev = sess.workspace || workspaceDir();
-    saveWorkspace(chosen);
     const ok = await restartSession(sess, chosen);
-    if (!ok) {
+    if (sess.closed) return;
+    if (ok) {
+      saveWorkspace(chosen);
+    } else {
       saveWorkspace(prev);
       const recovered = await restartSession(sess, prev);
+      if (sess.closed) return;
       await dialog.showMessageBox(dialogParent(), {
         type: "error",
         title: "cfcode",
@@ -817,9 +935,14 @@ function openProfileInWindow() {
 function createSessionWindow(sess) {
   const wsState = loadWindowState();
   const idx = sessions.length;
+  const areas = displayWorkAreas();
+  const shifted = idx > 0 ? { x: wsState.x + idx * 24, y: wsState.y + idx * 24, width: wsState.width, height: wsState.height } : wsState;
+  const bounds = resolveWindowBounds(shifted, areas);
   const opts = {
-    width: wsState.width,
-    height: wsState.height,
+    width: bounds.width,
+    height: bounds.height,
+    x: bounds.x,
+    y: bounds.y,
     minWidth: 900,
     minHeight: 600,
     backgroundColor: palette().bg,
@@ -835,10 +958,6 @@ function createSessionWindow(sess) {
       preload: path.join(__dirname, "preload.js"),
     },
   };
-  if (Number.isFinite(wsState.x) && Number.isFinite(wsState.y)) {
-    opts.x = wsState.x + idx * 24;
-    opts.y = wsState.y + idx * 24;
-  }
   const win = new BrowserWindow(opts);
   sess.win = win;
   const sameOrigin = (raw) => {
@@ -859,6 +978,7 @@ function createSessionWindow(sess) {
   win.on("focus", () => { focusedSession = sess; });
   win.on("close", () => saveWindowState(win));
   win.on("closed", () => {
+    sess.closed = true;
     sess.win = null;
     sess.serverStopped = false;
     if (sess.recoveryTimer) { clearTimeout(sess.recoveryTimer); sess.recoveryTimer = null; }
@@ -888,9 +1008,34 @@ function createSessionWindow(sess) {
     }
   });
   win.webContents.on("did-finish-load", () => {
+    sess.loadRetries = 0;
     try { win.webContents.send("cfcode:update-status", updateState); } catch (_) {}
   });
-  win.loadURL(`${sess.origin}/?n=${sess.nonce}`);
+  // Renderer mati (OOM/crash) → muat ulang jendela, jangan biarkan layar mati.
+  win.webContents.on("render-process-gone", (_ev, details) => {
+    if (!details || details.reason === "clean-exit") return;
+    log("renderer berhenti (" + details.reason + "), memuat ulang jendela");
+    if (sess.win !== win) return;
+    setTimeout(() => {
+      if (sess.win === win && !win.isDestroyed()) { try { win.reload(); } catch (_) {} }
+    }, 600);
+  });
+  win.webContents.on("did-fail-load", (_ev, errorCode, errorDescription, _url, isMainFrame) => {
+    if (!isMainFrame || errorCode === -3) return; // -3 = ERR_ABORTED (navigasi diganti)
+    if (sess.win !== win || win.isDestroyed()) return;
+    sess.loadRetries = (sess.loadRetries || 0) + 1;
+    log("gagal memuat UI: " + errorDescription + " (percobaan " + sess.loadRetries + ")");
+    if (sess.loadRetries > 5) {
+      try { win.webContents.send("cfcode:server-status", { status: "failed", message: "UI gagal dimuat — buka Profil lalu pilih Restart server lokal." }); } catch (_) {}
+      return;
+    }
+    setTimeout(() => {
+      if (sess.win !== win || win.isDestroyed()) return;
+      const alive = sess.proc && sess.proc.exitCode === null && sess.proc.signalCode === null;
+      if (alive) win.loadURL(`${sess.origin}/?n=${sess.nonce}`).catch(() => {});
+    }, 800);
+  });
+  win.loadURL(`${sess.origin}/?n=${sess.nonce}`).catch(() => {});
   focusedSession = sess;
 }
 
@@ -948,8 +1093,26 @@ const gotLock = app.requestSingleInstanceLock();
 if (!gotLock) {
   app.quit();
 } else {
-  app.on("second-instance", () => {
-    openSession().catch((e) => log("second-instance gagal: " + (e && e.message)));
+  app.on("second-instance", (_ev, argv) => {
+    // `cfcode-desktop /path` saat app sudah jalan: pakai folder itu untuk
+    // sesi yang ada atau buka sesi baru, bukan diabaikan.
+    let argDir = "";
+    for (const a of Array.isArray(argv) ? argv.slice(1) : []) {
+      if (!a || a.startsWith("-")) continue;
+      try { if (fs.statSync(a).isDirectory()) { argDir = path.resolve(a); break; } } catch (_) {}
+    }
+    (async () => {
+      if (argDir && ensureWritableDir(argDir)) {
+        const sess = focusedSession || sessions[0];
+        if (sess && !sess.closed) {
+          saveWorkspace(argDir);
+          const ok = await restartSession(sess, argDir);
+          if (!ok) { log("gagal pindah folder dari second-instance: " + argDir); return; }
+          return;
+        }
+      }
+      await openSession();
+    })().catch((e) => log("second-instance gagal: " + (e && e.message)));
   });
 
   app.whenReady().then(async () => {
@@ -1016,9 +1179,32 @@ if (!gotLock) {
     app.isQuitting = true;
     shuttingDown = true;
     for (const s of sessions) {
+      s.closed = true;
+      if (s.recoveryTimer) { clearTimeout(s.recoveryTimer); s.recoveryTimer = null; }
       if (s.proc && !s.proc.killed) {
         try { s.proc.kill(); } catch (_) {}
       }
     }
+    for (const p of liveProcs) {
+      if (p && !p.killed) { try { p.kill(); } catch (_) {} }
+    }
+  });
+  // Jaring pengaman terakhir: hentikan paksa sisa server lokal sebelum proses keluar.
+  app.on("will-quit", (e) => {
+    if (quitDone) return;
+    const sisa = [...liveProcs].filter((p) => p && p.exitCode === null && p.signalCode === null);
+    if (!sisa.length) return;
+    e.preventDefault();
+    quitDone = true;
+    (async () => {
+      for (const p of sisa) {
+        try { p.kill("SIGKILL"); } catch (_) {}
+      }
+      await new Promise((r) => setTimeout(r, 300));
+      for (const p of [...liveProcs]) {
+        try { p.kill("SIGKILL"); } catch (_) {}
+      }
+      app.quit();
+    })();
   });
 }

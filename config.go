@@ -155,6 +155,11 @@ func loadConfig() Config {
 	if err != nil && !os.IsNotExist(err) {
 		fmt.Fprintln(os.Stderr, "peringatan:", err)
 	}
+	return applyConfigOverlay(cfg)
+}
+
+// applyConfigOverlay menimpa config dari file dengan nilai environment.
+func applyConfigOverlay(cfg Config) Config {
 	baseURL, model, apiKey, autoApprove, fullAccess := envConfigOverlay()
 	if baseURL != "" {
 		cfg.BaseURL = baseURL

@@ -18,7 +18,7 @@ cat > "$1" <<JSON
   "copyright": "Copyright © 2026 CFrouter",
   "publish": [{ "provider": "github", "owner": "cfrouter", "repo": "cfcode" }],
   "directories": { "output": "$OUT", "buildResources": "build" },
-  "files": ["main.js", "preload.js", "package.json", "updater-integrity.js", "build/icon.png"],
+  "files": ["main.js", "preload.js", "package.json", "updater-integrity.js", "window-bounds.js", "build/icon.png"],
   "extraResources": [ { "from": "$2", "to": "$3" } ],
   "win": { "target": [{ "target": "nsis", "arch": ["x64"] }], "artifactName": "cfcode-setup-windows-\${arch}.\${ext}", "icon": "build/icon.png", "requestedExecutionLevel": "highestAvailable" },
   "nsis": { "oneClick": false, "perMachine": false, "allowElevation": false, "allowToChangeInstallationDirectory": true, "createDesktopShortcut": true, "createStartMenuShortcut": true, "shortcutName": "cfcode", "runAfterFinish": true, "uninstallDisplayName": "cfcode", "deleteAppDataOnUninstall": false },

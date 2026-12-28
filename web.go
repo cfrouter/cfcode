@@ -69,6 +69,11 @@ type webServer struct {
 	sessMu    sync.Mutex
 	sessSig   string
 	sessCache []byte
+	// cfgFileSig/cfgFileAt: perubahan config.json dari proses lain (jendela
+	// desktop kedua = server cfcode lain dengan HOME yang sama) dimuat ulang
+	// di request berikutnya, bukan menunggu restart.
+	cfgFileSig string
+	cfgFileAt  time.Time
 }
 
 var webToken string
@@ -321,6 +326,8 @@ func (s *webServer) commitConfig(candidate, fileCfg Config, clearApproveAlways b
 	if err := persist(fileCfg); err != nil {
 		return err
 	}
+	s.cfgFileSig = configFileSignature(fileCfg)
+	s.cfgFileAt = time.Now()
 	s.mu.Lock()
 	s.cfg = candidate
 	setFullAccess(candidate.FullAccess)
@@ -329,6 +336,52 @@ func (s *webServer) commitConfig(candidate, fileCfg Config, clearApproveAlways b
 	}
 	s.mu.Unlock()
 	return nil
+}
+
+// configFileSignature: sidik isi config yang disimpan; dipakai untuk mendeteksi
+// perubahan dari proses lain (desktop 2 jendela = 2 proses server, HOME sama).
+func configFileSignature(cfg Config) string {
+	b, err := json.Marshal(normalizeConfig(cfg))
+	if err != nil {
+		return ""
+	}
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:])
+}
+
+// reloadConfigIfChanged memuat ulang config dari disk bila config.json diubah
+// proses lain. Dicek paling sering tiap 500ms. Nilai dari env tetap di-overlay.
+func (s *webServer) reloadConfigIfChanged() {
+	s.mu.Lock()
+	lastAt := s.cfgFileAt
+	s.mu.Unlock()
+	if !lastAt.IsZero() && time.Since(lastAt) < 500*time.Millisecond {
+		return
+	}
+	fileCfg, err := loadFileConfig()
+	if err != nil {
+		return
+	}
+	sig := configFileSignature(fileCfg)
+	s.mu.Lock()
+	s.cfgFileAt = time.Now()
+	if s.cfgFileSig == "" {
+		s.cfgFileSig = sig
+		s.mu.Unlock()
+		return
+	}
+	if s.cfgFileSig == sig {
+		s.mu.Unlock()
+		return
+	}
+	s.cfgFileSig = sig
+	next := applyConfigOverlay(fileCfg)
+	s.cfg = next
+	setFullAccess(next.FullAccess)
+	s.mu.Unlock()
+	if next.APIKey != "" {
+		setActiveSecrets(next.APIKey)
+	}
 }
 
 // handleUsage mengembalikan pemakaian & kuota key produksi (portal dashboard).
@@ -1690,10 +1743,24 @@ func serveWeb(cfg Config, addr string) error {
 		return err
 	}
 	fileServer := http.FileServer(http.FS(sub))
-	mux.HandleFunc("/api/config", s.handleConfig)
-	mux.HandleFunc("/api/models", s.handleModels)
-	mux.HandleFunc("/api/usage", s.handleUsage)
-	mux.HandleFunc("/api/chat", s.handleChat)
+	// Config bisa diubah proses lain (jendela desktop kedua) — muat ulang bila
+	// file berubah sebelum request ditangani.
+	mux.HandleFunc("/api/config", func(w http.ResponseWriter, r *http.Request) {
+		s.reloadConfigIfChanged()
+		s.handleConfig(w, r)
+	})
+	mux.HandleFunc("/api/chat", func(w http.ResponseWriter, r *http.Request) {
+		s.reloadConfigIfChanged()
+		s.handleChat(w, r)
+	})
+	mux.HandleFunc("/api/models", func(w http.ResponseWriter, r *http.Request) {
+		s.reloadConfigIfChanged()
+		s.handleModels(w, r)
+	})
+	mux.HandleFunc("/api/usage", func(w http.ResponseWriter, r *http.Request) {
+		s.reloadConfigIfChanged()
+		s.handleUsage(w, r)
+	})
 	mux.HandleFunc("/api/reset", s.handleReset)
 	mux.HandleFunc("/api/abort", s.handleAbort)
 	mux.HandleFunc("/api/sessions/delete", s.handleSessionDelete)
