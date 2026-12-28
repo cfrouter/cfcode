@@ -729,21 +729,27 @@ button.backend-chip:hover { background: var(--hover); }
 }
 
 /* ---------- profil & pemakaian ---------- */
-.prof-head { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; }
-.prof-key { font-family: var(--mono); font-size: 13px; color: var(--label-1, inherit); }
-.prof-quota { display: flex; flex-direction: column; gap: 6px; }
+/* Semua teks bisa panjang tanpa spasi (masked key, nama model, path, URL) —
+   wajib boleh pecah di mana saja dan boleh menyusut agar tidak keluar kotak. */
+.prof-head { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; min-width: 0; }
+.prof-head > * { min-width: 0; overflow-wrap: anywhere; }
+.prof-key { font-family: var(--mono); font-size: 13px; color: var(--label-1, inherit); overflow-wrap: anywhere; word-break: break-word; }
+.prof-quota { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
 .prof-bar { height: 10px; border-radius: 999px; background: var(--active); overflow: hidden; }
 .prof-bar i { display: block; height: 100%; width: 0; background: var(--accent-fill); transition: width var(--dur) var(--ease); }
 .prof-bar i.warn { background: var(--err); }
 .prof-bar i.unlimited { background: var(--ok); }
-.prof-quota-row { display: flex; justify-content: space-between; gap: 10px; align-items: baseline; font-size: 13px; flex-wrap: wrap; }
-.prof-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
+.prof-quota-row { display: flex; justify-content: space-between; gap: 10px; align-items: baseline; font-size: 13px; flex-wrap: wrap; min-width: 0; }
+.prof-quota-row > * { min-width: 0; overflow-wrap: anywhere; }
+.prof-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; min-width: 0; }
 .prof-card { display: flex; flex-direction: column; gap: 4px; padding: 10px 12px; border-radius: var(--r-md); background: var(--hover); border: 1px solid var(--active); min-width: 0; }
-.prof-card b { font-size: 12.5px; font-weight: 600; overflow-wrap: anywhere; }
-.prof-models { display: flex; flex-direction: column; gap: 6px; }
-.prof-model { display: flex; justify-content: space-between; gap: 10px; align-items: baseline; font-size: 13px; padding: 6px 0; border-bottom: 1px solid var(--active); }
+.prof-card b { font-size: 12.5px; font-weight: 600; overflow-wrap: anywhere; min-width: 0; }
+.prof-models { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.prof-model { display: flex; justify-content: space-between; gap: 10px; align-items: baseline; font-size: 13px; padding: 6px 0; border-bottom: 1px solid var(--active); min-width: 0; }
 .prof-model:last-child { border-bottom: 0; }
-.prof-model b { font-weight: 500; overflow-wrap: anywhere; }
+.prof-model b { font-weight: 500; overflow-wrap: anywhere; min-width: 0; }
+.prof-model > span { flex: 0 0 auto; max-width: 100%; min-width: 0; overflow-wrap: anywhere; }
+#pfNote, #pfTokens { overflow-wrap: anywhere; min-width: 0; }
 @media (max-width: 560px) {
   .prof-grid { grid-template-columns: 1fr; }
 }
@@ -769,5 +775,12 @@ button.backend-chip:hover { background: var(--hover); }
 .ub-bar i { display: block; height: 100%; width: 0; background: var(--accent-fill); transition: width .2s ease; }
 .ub-actions { display: flex; gap: 6px; }
 
-.profile-diag{margin-top:16px;padding:12px;border:1px solid var(--border-l2);border-radius:var(--r-md);background:var(--bg-layer-2)}.diag-row{display:flex;justify-content:space-between;gap:12px;padding:5px 0;font-size:12px}.diag-row span{overflow-wrap:anywhere;text-align:right;color:var(--text-muted)}.diag-actions{display:flex;gap:8px;flex-wrap:wrap;margin-top:10px}
-.desktop-status{position:fixed;z-index:100;top:10px;left:50%;transform:translateX(-50%);max-width:min(720px,calc(100vw - 24px));padding:10px 14px;border:1px solid var(--border-l2);border-radius:12px;background:var(--bg-layer-2);box-shadow:0 8px 28px #0003;color:var(--text);font-size:13px}.profile-diag{margin-top:16px;padding:12px;border:1px solid var(--border-l2);border-radius:var(--r-md);background:var(--bg-layer-2)}.diag-row{display:flex;justify-content:space-between;gap:12px;padding:5px 0;font-size:12px}.diag-row span{overflow-wrap:anywhere;text-align:right;color:var(--text-muted)}.diag-actions{display:flex;gap:8px;flex-wrap:wrap;margin-top:10px}
+/* ---------- diagnostik desktop (modal profil) ---------- */
+.profile-diag { margin-top: 16px; padding: 12px; border: 1px solid var(--border-l2); border-radius: var(--r-md); background: var(--bg-layer-2); min-width: 0; }
+.profile-diag .section-label { margin-top: 0; }
+.diag-row { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 2px 12px; padding: 5px 0; font-size: 12px; min-width: 0; }
+.diag-row b { flex: 0 0 auto; }
+.diag-row span { min-width: 0; max-width: 100%; margin-left: auto; overflow-wrap: anywhere; text-align: right; color: var(--label-3); }
+.diag-actions { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 10px; }
+
+.desktop-status{position:fixed;z-index:100;top:10px;left:50%;transform:translateX(-50%);max-width:min(720px,calc(100vw - 24px));padding:10px 14px;border:1px solid var(--border-l2);border-radius:12px;background:var(--bg-layer-2);box-shadow:0 8px 28px #0003;color:var(--label-1);font-size:13px}

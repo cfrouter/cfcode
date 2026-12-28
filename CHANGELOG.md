@@ -5,6 +5,7 @@ Format mengikuti [Keep a Changelog](https://keepachangelog.com/id/1.1.0/).
 ## [v0.2.2] — 2026-12-28
 
 ### Web UI & desktop
+- Perbaiki teks modal Profil yang keluar dari kotak (masked key, tautan alasan, nama model, path diagnostik) pada layar sempit atau teks panjang: semua baris kini boleh membungkus dan menyusut di dalam kartu.
 - Wordmark `cfcode` mengikuti wordmark `cfrouter`: huruf sans medium lowercase dengan tracking rapat dan kotak ember kecil di baseline — diterapkan pada sidebar Web UI, splash desktop, dan judul section cfcode di landing cfrouter.com.
 
 ## [v0.2.1] — 2026-12-28
