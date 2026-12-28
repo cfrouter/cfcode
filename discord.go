@@ -595,10 +595,8 @@ func (s *webServer) handleDiscordMessage(ctx context.Context, token, channelID, 
 		return
 	}
 
-	hist := discordHistory(channelID)
-	if len(hist) > 40 {
-		hist = hist[len(hist)-40:]
-	}
+	// Batasi riwayat; jangan memutus pasangan assistant(tool_calls)/tool.
+	hist := connectorHistoryTail(discordHistory(channelID), 40)
 	msgs := append(append([]Message{}, hist...), Message{Role: "user", Content: trimmed})
 
 	// Indikator mengetik selama agent bekerja.

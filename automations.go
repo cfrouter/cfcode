@@ -7,6 +7,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
@@ -210,7 +211,9 @@ func (s *webServer) startAutomationScheduler() {
 				}
 			}
 			if changed {
-				_ = saveAutomations(list)
+				if serr := saveAutomations(list); serr != nil {
+					fmt.Fprintln(os.Stderr, "peringatan automation: gagal simpan status:", serr)
+				}
 			}
 			automationMu.Unlock()
 			for _, t := range due {
@@ -247,7 +250,11 @@ func (s *webServer) runAutomationTask(task automationTask) {
 	}
 	_, _, err := runAgent(ctx, cfg, &msgs, approve, nil)
 	if _, serr := saveSession("", msgs); serr != nil {
-		err = fmt.Errorf("gagal simpan sesi: %v", serr)
+		if err != nil {
+			err = errors.Join(err, fmt.Errorf("gagal simpan sesi: %v", serr))
+		} else {
+			err = fmt.Errorf("gagal simpan sesi: %v", serr)
+		}
 	}
 	automationMu.Lock()
 	list, lerr := loadAutomations()
@@ -266,7 +273,9 @@ func (s *webServer) runAutomationTask(task automationTask) {
 			}
 		}
 	}
-	_ = saveAutomations(list)
+	if serr := saveAutomations(list); serr != nil {
+		fmt.Fprintln(os.Stderr, "peringatan automation: gagal simpan hasil:", serr)
+	}
 	automationMu.Unlock()
 }
 

@@ -7,6 +7,7 @@ package main
 import (
 	"html"
 	"regexp"
+	"strconv"
 	"strings"
 )
 
@@ -34,7 +35,7 @@ func markdownToTelegramHTML(src string) string {
 			tag = `<pre>` + body + `</pre>`
 		}
 		blocks = append(blocks, tag)
-		return "\uE000B" + string(rune('A'+len(blocks)-1)) + "\uE000"
+		return "\uE000B" + strconv.Itoa(len(blocks)-1) + "\uE000"
 	})
 	// 2. escape seluruh sisa teks
 	s = html.EscapeString(s)
@@ -43,7 +44,7 @@ func markdownToTelegramHTML(src string) string {
 	s = tgInlineCodeRe.ReplaceAllStringFunc(s, func(m string) string {
 		sub := tgInlineCodeRe.FindStringSubmatch(m)
 		codes = append(codes, sub[1])
-		return "\uE000C" + string(rune('A'+len(codes)-1)) + "\uE000"
+		return "\uE000C" + strconv.Itoa(len(codes)-1) + "\uE000"
 	})
 	// 4. bold, strike, italic, link
 	s = tgBoldRe.ReplaceAllString(s, "<b>$1</b>")
@@ -52,11 +53,11 @@ func markdownToTelegramHTML(src string) string {
 	s = tgLinkRe.ReplaceAllString(s, `<a href="$2">$1</a>`)
 	// 5. kembalikan inline code (isi sudah ter-escape)
 	for i, c := range codes {
-		s = strings.ReplaceAll(s, "\uE000C"+string(rune('A'+i))+"\uE000", "<code>"+c+"</code>")
+		s = strings.ReplaceAll(s, "\uE000C"+strconv.Itoa(i)+"\uE000", "<code>"+c+"</code>")
 	}
 	// 6. kembalikan code block
 	for i, b := range blocks {
-		s = strings.ReplaceAll(s, "\uE000B"+string(rune('A'+i))+"\uE000", b)
+		s = strings.ReplaceAll(s, "\uE000B"+strconv.Itoa(i)+"\uE000", b)
 	}
 	return s
 }

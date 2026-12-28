@@ -18,6 +18,15 @@ Format mengikuti [Keep a Changelog](https://keepachangelog.com/id/1.1.0/).
 ### Rilis & dependency
 - Perbaiki lockfile Electron untuk mengunci `chromium-pickle-js` ke versi yang tersedia (0.2.0); `npm ci` dan audit dependency lolos.
 
+### Perbaikan
+- Connector Telegram/Discord tidak lagi mewarisi `auto_approve` global (tool mutating dari chat selalu ditolak); token bot disamarkan dari log; riwayat 40 pesan tidak memutus pasangan tool call; pratinjau live memakai rune.
+- Desktop: recovery otomatis tetap bekerja setelah crash berulang; restart bersamaan tidak memicu server ganda; timer recovery dibatalkan saat jendela ditutup; port sesi tidak saling menimpa; error spawn dilaporkan cepat; diagnostik tidak lagi memotong log server.
+- Undo: `undo_id` ikut tersimpan di riwayat tool call; snapshot dibatasi 16 entri; `write_file` ke file >8 MiB tetap berjalan tanpa Undo.
+- MCP: rute tool memakai nama lengkap (server dengan prefix serupa tidak tertukar); hasil refresh usang tidak menimpa cache baru.
+- Automations: kegagalan simpan dilaporkan; error agent dan error simpan sesi digabung.
+- Streaming: `[DONE]` tanpa jawaban dianggap error; respons non-stream mengisi ID/Type tool call.
+- Web UI: catatan pemakaian tidak tertinggal di "Memuat…", diagnostik desktop tidak terhapus saat pemakaian tidak tersedia; placeholder markdown Telegram aman untuk >31 blok kode.
+
 ## [v0.1.0] — 2026-12-24
 
 Rilis awal cfcode: coding agent CFrouter lokal dengan CLI, Web UI/PWA, tool, plugin, automation, connector, serta desktop Electron untuk Windows, macOS, Linux dan Android/Termux CLI.

@@ -796,13 +796,20 @@ func toolFetchURLCtx(ctx context.Context, args map[string]any) string {
 // ---- write_file / edit_file (atomik) --------------------------------------
 
 func atomicWrite(p string, data []byte) error {
-	dir := filepath.Dir(p)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return err
-	}
 	mode := os.FileMode(0o644)
 	if st, err := os.Stat(p); err == nil {
 		mode = st.Mode().Perm()
+	}
+	return atomicWriteMode(p, data, mode)
+}
+
+// atomicWriteMode menulis atomik dengan mode eksplisit untuk file baru
+// (mode temp di-chmod SEBELUM rename supaya file tidak pernah hidup dengan
+// izin longgar, walau sesaat).
+func atomicWriteMode(p string, data []byte, mode os.FileMode) error {
+	dir := filepath.Dir(p)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
 	}
 	tmp, err := os.CreateTemp(dir, ".cfcode-*.tmp")
 	if err != nil {
@@ -858,6 +865,18 @@ func registerFileUndo(path string, before []byte, existed bool, after []byte) st
 		}
 	}
 	fileUndoSnapshots[id] = fileUndoSnapshot{path: path, before: append([]byte(nil), before...), existed: existed, afterHash: sha256.Sum256(after), expires: now.Add(30 * time.Minute)}
+	// Batasi jumlah snapshot agar memori tidak tumbuh tanpa batas (maks 16).
+	const maxUndoSnapshots = 16
+	for len(fileUndoSnapshots) > maxUndoSnapshots {
+		var oldestID string
+		var oldest time.Time
+		for k, v := range fileUndoSnapshots {
+			if oldestID == "" || v.expires.Before(oldest) {
+				oldestID, oldest = k, v.expires
+			}
+		}
+		delete(fileUndoSnapshots, oldestID)
+	}
 	return id
 }
 
@@ -888,26 +907,31 @@ func toolWriteFile(args map[string]any) string {
 	}
 	var before []byte
 	existed := false
+	canUndo := true
 	if info, serr := os.Stat(p); serr == nil {
 		if !info.Mode().IsRegular() {
 			return "error: bukan file biasa"
 		}
 		if info.Size() > 8<<20 {
-			return "error: file terlalu besar untuk undo snapshot"
+			// Terlalu besar untuk snapshot undo: tulis tetap jalan, tanpa Undo.
+			canUndo = false
+		} else {
+			before, err = readFileInRootLimit(root, p, 8<<20)
+			if err != nil {
+				return "error: " + err.Error()
+			}
+			existed = true
 		}
-		before, err = readFileInRootLimit(root, p, 8<<20)
-		if err != nil {
-			return "error: " + err.Error()
-		}
-		existed = true
 	} else if !os.IsNotExist(serr) {
 		return "error: " + serr.Error()
 	}
 	if err := writeFileAtomicInRoot(root, p, []byte(content)); err != nil {
 		return "error: " + err.Error()
 	}
-	undoID := registerFileUndo(p, before, existed, []byte(content))
-	args["_undo"] = map[string]any{"undo_id": undoID}
+	if canUndo {
+		undoID := registerFileUndo(p, before, existed, []byte(content))
+		args["_undo"] = map[string]any{"undo_id": undoID}
+	}
 	return fmt.Sprintf("ok: menulis %s (%d byte)", p, len(content))
 }
 

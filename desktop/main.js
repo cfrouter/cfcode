@@ -46,6 +46,7 @@ async function checkManualRelease() {
   try {
     const res = await fetch("https://api.github.com/repos/cfrouter/cfcode/releases/latest", {
       headers: { "User-Agent": "cfcode/" + app.getVersion(), Accept: "application/vnd.github+json" },
+      signal: AbortSignal.timeout(15000),
     });
     if (!res.ok) throw new Error("HTTP " + res.status);
     const data = await res.json();
@@ -469,8 +470,12 @@ async function waitForServer(port, token, timeoutMs = 30000) {
   throw lastErr || new Error("server lokal tidak merespons");
 }
 
+function serverLogPath() {
+  return path.join(app.getPath("userData"), "cfcode-server.log");
+}
+
 function openLogFile() {
-  const logFile = path.join(app.getPath("userData"), "cfcode-server.log");
+  const logFile = serverLogPath();
   try {
     const st = fs.statSync(logFile);
     if (st.size > 2 * 1024 * 1024) fs.truncateSync(logFile, 0);
@@ -588,13 +593,14 @@ async function spawnServer(ws, preferSavedPort, connectorsEnabled = false) {
   } finally {
     try { fs.closeSync(fd); } catch (_) {}
   }
-  const sess = { proc, port, token, nonce, origin: `http://127.0.0.1:${port}`, workspace: ws, win: null };
+  const sess = { proc, port, token, nonce, origin: `http://127.0.0.1:${port}`, workspace: ws, win: null, preferSaved: !!preferSavedPort };
   proc.expectedStop = true;
   let failStart;
   const startFailed = new Promise((_, reject) => { failStart = reject; });
   startFailed.catch(() => {});
   proc.on("error", (err) => {
-    if (proc.expectedStop) return;
+    // Jangan telan error spawn (ENOENT/EACCES): expectedStop bernilai true
+    // selama startup, jadi error harus tetap dilaporkan & menggagalkan start.
     log("server lokal error: " + (err && err.message));
     failStart(err);
   });
@@ -608,14 +614,17 @@ async function spawnServer(ws, preferSavedPort, connectorsEnabled = false) {
     if (sess.win && !sess.win.isDestroyed()) {
       sess.serverStopped = true;
       try { sess.win.webContents.send("cfcode:server-status", { status: "stopped", code, message: "Server lokal berhenti" }); } catch (_) {}
-      const timer = setTimeout(async () => {
+      if (sess.recoveryTimer) clearTimeout(sess.recoveryTimer);
+      sess.recoveryTimer = setTimeout(async () => {
+        sess.recoveryTimer = null;
         if (shuttingDown || sess.proc !== proc || !sess.serverStopped) return;
+        if (!sess.win || sess.win.isDestroyed()) return;
         if (await restartSession(sess, sess.workspace)) {
           sess.serverStopped = false;
           try { sess.win.webContents.send("cfcode:server-status", { status: "recovered", message: "Server lokal tersambung kembali" }); } catch (_) {}
         }
       }, 900);
-      if (timer.unref) timer.unref();
+      if (sess.recoveryTimer.unref) sess.recoveryTimer.unref();
     } else if (sessions.length <= 1) {
       app.quit();
     }
@@ -630,24 +639,36 @@ async function spawnServer(ws, preferSavedPort, connectorsEnabled = false) {
   return sess;
 }
 
-// restartSession: ganti server satu sesi (workspace sama / baru), rollback
-// ditangani pemanggil.
-async function restartSession(sess, ws) {
+// restartSession: ganti server satu sesi (workspace sama / baru). Pemanggil
+// bersamaan (timer recovery vs tombol Restart vs pilih folder) berbagi promise
+// yang sama supaya tidak pernah ada dua server hidup untuk satu sesi.
+function restartSession(sess, ws) {
+  if (sess._restartPromise) return sess._restartPromise;
+  sess._restartPromise = doRestartSession(sess, ws).finally(() => { sess._restartPromise = null; });
+  return sess._restartPromise;
+}
+
+async function doRestartSession(sess, ws) {
   try {
     if (sess.proc && sess.proc.exitCode === null && sess.proc.signalCode === null) await stopServerProc(sess.proc);
     let next;
     try {
-      next = await spawnServer(ws, true, sess === connectorOwner);
+      next = await spawnServer(ws, !!sess.preferSaved, sess === connectorOwner);
     } catch (err) {
       log("restart sesi gagal: " + (err && err.message));
-      next = await spawnServer(ws, true, sess === connectorOwner);
+      next = await spawnServer(ws, !!sess.preferSaved, sess === connectorOwner);
     }
+    // Objek `next` dipegang listener exit proses baru: ikat ke jendela yang
+    // sama supaya crash berikutnya tetap bisa recovery (bukan app.quit).
+    next.win = sess.win;
+    next.serverStopped = false;
     sess.proc = next.proc;
     sess.port = next.port;
     sess.token = next.token;
     sess.nonce = next.nonce;
     sess.origin = next.origin;
     sess.workspace = ws;
+    sess.serverStopped = false;
     if (sess.win && !sess.win.isDestroyed()) sess.win.loadURL(`${sess.origin}/?n=${sess.nonce}`);
     return true;
   } catch (err) {
@@ -838,6 +859,8 @@ function createSessionWindow(sess) {
   win.on("close", () => saveWindowState(win));
   win.on("closed", () => {
     sess.win = null;
+    sess.serverStopped = false;
+    if (sess.recoveryTimer) { clearTimeout(sess.recoveryTimer); sess.recoveryTimer = null; }
     const i = sessions.indexOf(sess);
     if (i >= 0) sessions.splice(i, 1);
     if (focusedSession === sess) focusedSession = sessions[0] || null;
@@ -905,9 +928,9 @@ function buildMenu() {
         { label: "Jendela baru (sesi baru)", accelerator: "CmdOrCtrl+Shift+N", click: () => openSession().catch((e) => log("gagal buka sesi: " + e.message)) },
         { type: "separator" },
         { label: "Profil & pemakaian", click: () => openProfileInWindow() },
-        { label: "Pilih folder kerja…", accelerator: "CmdOrCtrl+O", click: () => pickWorkspace() },
+        { label: "Pilih folder kerja…", accelerator: "CmdOrCtrl+O", click: () => pickWorkspace().catch((e) => log("pilih folder gagal: " + (e && e.message))) },
         { type: "separator" },
-        { label: "Periksa pembaruan…", click: () => checkUpdatesManual() },
+        { label: "Periksa pembaruan…", click: () => checkUpdatesManual().catch((e) => log("periksa pembaruan gagal: " + (e && e.message))) },
         { label: "Muat ulang", accelerator: "CmdOrCtrl+R", click: () => focusedSession && focusedSession.win && focusedSession.win.reload() },
         { type: "separator" },
         { label: "Tentang cfcode", click: () => showAbout() },
@@ -950,7 +973,7 @@ if (!gotLock) {
       let serverVersion = "tidak diketahui";
       try { serverVersion = await readLocalServerVersion(sess); } catch (e) { serverVersion = "gagal diperiksa: " + e.message; }
       const running = !!(sess.proc && sess.proc.exitCode === null && sess.proc.signalCode === null);
-      return { app_version: app.getVersion(), server_version: serverVersion, workspace: sess.workspace, server_status: running ? "berjalan" : "berhenti", log_path: mainLogFile() + " · " + openLogFile() };
+      return { app_version: app.getVersion(), server_version: serverVersion, workspace: sess.workspace, server_status: running ? "berjalan" : "berhenti", log_path: mainLogFile() + " · " + serverLogPath() };
     });
     ipcMain.handle("cfcode:restart-server", async (ev) => {
       const sess = sessions.find((s) => s.win && s.win.webContents === ev.sender);

@@ -85,10 +85,11 @@ func saveConnectors(cc connectorsConfig) error {
 	if err != nil {
 		return err
 	}
-	if err := atomicWrite(p, append(b, '\n')); err != nil {
+	// 0600 dipasang SEBELUM rename (tanpa window file token bermode 0644).
+	if err := atomicWriteMode(p, append(b, '\n'), 0o600); err != nil {
 		return err
 	}
-	return os.Chmod(p, 0o600)
+	return nil
 }
 
 func maskConnectorToken(t string) string {
@@ -354,8 +355,10 @@ func refreshMCPToolsForCurrent() error {
 	sig := mcpConfigSignature(servers)
 	mcpCache.mu.Lock()
 	mcpCache.refreshing = true
+	mcpCache.gen++
+	gen := mcpCache.gen
 	mcpCache.mu.Unlock()
-	refreshMCPTools(sig, servers)
+	refreshMCPTools(sig, servers, gen)
 	return nil
 }
 
@@ -478,6 +481,9 @@ func (s *webServer) agentConfig() Config {
 // — persetujuan hanya bisa diberikan di cfcode. Mengembalikan error bila ada.
 func (s *webServer) runConnectorTurn(ctx context.Context, msgs *[]Message, onEvent func(map[string]any)) error {
 	cfg := s.agentConfig()
+	// Tool mutating dari connector TIDAK boleh mewarisi auto-approve global:
+	// persetujuan hanya lewat deny di bawah (selalu tolak).
+	cfg.AutoApprove = false
 	deny := func(name string, args map[string]any) (bool, string) {
 		return false, "connector: tool butuh persetujuan manual di cfcode"
 	}
@@ -616,6 +622,19 @@ func resetTelegramHistory(chat int64) {
 	setTelegramHistory(chat, nil)
 }
 
+// connectorHistoryTail mengambil maksimal max pesan terakhir riwayat
+// connector. Pesan role=tool yatim (pasangan assistant tool_calls-nya
+// terpotong) dibuang supaya provider tidak menolak seluruh percakapan.
+func connectorHistoryTail(hist []Message, max int) []Message {
+	if len(hist) > max {
+		hist = hist[len(hist)-max:]
+	}
+	for len(hist) > 0 && hist[0].Role == "tool" {
+		hist = hist[1:]
+	}
+	return hist
+}
+
 func claimTelegramChat(chat int64) bool {
 	telegramState.mu.Lock()
 	defer telegramState.mu.Unlock()
@@ -699,11 +718,9 @@ func (s *webServer) handleTelegramMessage(ctx context.Context, api string, token
 		return
 	}
 
-	hist := telegramHistory(chat)
-	// Batasi riwayat agar konteks tidak tumbuh tanpa batas.
-	if len(hist) > 40 {
-		hist = hist[len(hist)-40:]
-	}
+	// Batasi riwayat agar konteks tidak tumbuh tanpa batas; jangan memutus
+	// pasangan assistant(tool_calls)/tool.
+	hist := connectorHistoryTail(telegramHistory(chat), 40)
 	msgs := append(append([]Message{}, hist...), Message{Role: "user", Content: trimmed})
 
 	// Indikator "mengetik" selama agent bekerja.
@@ -732,8 +749,8 @@ func (s *webServer) handleTelegramMessage(ctx context.Context, api string, token
 			return
 		}
 		display := cur
-		if len(display) > 3500 {
-			display = display[len(display)-3500:]
+		if rs := []rune(display); len(rs) > 3500 {
+			display = string(rs[len(rs)-3500:])
 		}
 		display += "\n…"
 		if display == lastEditText {
@@ -898,7 +915,13 @@ func (s *webServer) runTelegramBridge(ctx context.Context, tc telegramConnector)
 	api := telegramAPIBase() + "/bot" + token
 	allow := parseConnectorIDs(tc.AllowChatIDs)
 	logf := func(format string, args ...any) {
-		fmt.Fprintf(os.Stderr, "[connector telegram] "+format+"\n", args...)
+		msg := fmt.Sprintf(format, args...)
+		// Jangan pernah cetak token bot ke log: error *url.Error memuat URL
+		// lengkap /bot<token>/... .
+		if token != "" {
+			msg = strings.ReplaceAll(msg, token, "***")
+		}
+		fmt.Fprintf(os.Stderr, "[connector telegram] %s\n", msg)
 	}
 	logf("bridge mulai (allowlist=%d chat)", len(allow))
 	defer logf("bridge berhenti")

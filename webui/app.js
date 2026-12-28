@@ -1279,7 +1279,6 @@ function renderProfile(u) {
     $('#pf7d').textContent = '—';
     $('#pfTotal').textContent = '—';
     note.textContent = (u && u.reason) || '';
-    const diag = $('#pfDiag'); if (diag) diag.innerHTML = '';
     return;
   }
   const q = u.quota;
@@ -1323,6 +1322,9 @@ function renderProfile(u) {
   if (tokEl) {
     tokEl.textContent = 'Token: ' + fmtInt(u.tokens_in) + ' masuk · ' + fmtInt(u.tokens_out) + ' keluar · ' + fmtInt(u.tokens_cached) + ' cache';
   }
+  const upd = u.fetched_at ? 'Diperbarui ' + new Date(u.fetched_at).toLocaleString() : '';
+  const blockNote = u.blocked && u.reason ? 'Akses dibatasi: ' + u.reason : '';
+  note.textContent = [blockNote, upd].filter(Boolean).join(' · ');
 }
 
 async function loadUsage(fresh) {

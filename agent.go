@@ -232,7 +232,8 @@ func runAgent(ctx context.Context, cfg Config, msgs *[]Message, approve Approver
 			}
 			return res.Content, stats, nil
 		}
-		for _, tc := range res.ToolCalls {
+		for i := range res.ToolCalls {
+			tc := res.ToolCalls[i]
 			args, parseErr := parseArgs(tc.Function.Arguments)
 			if emit != nil {
 				emit("tool_start", map[string]any{"name": tc.Function.Name, "args": prettyArgs(args), "detail": describeArgs(tc.Function.Name, args)})
@@ -292,7 +293,7 @@ func runAgent(ctx context.Context, cfg Config, msgs *[]Message, approve Approver
 							if json.Unmarshal([]byte(tc.Function.Arguments), &parsed) == nil {
 								parsed["undo_id"] = id
 								if b, err := json.Marshal(parsed); err == nil {
-									tc.Function.Arguments = string(b)
+									res.ToolCalls[i].Function.Arguments = string(b)
 								}
 							}
 						}

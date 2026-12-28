@@ -448,6 +448,7 @@ func chatStream(ctx context.Context, cfg Config, messages []Message, tools []map
 		if full.Usage != nil {
 			cacheTokens = full.Usage.CacheRead() + full.Usage.CacheWrite()
 		}
+		fillToolCallDefaults(msg.ToolCalls)
 		return chatResult{Content: msg.Content, ToolCalls: msg.ToolCalls, Finish: full.Choices[0].FinishReason, Usage: full.Usage, CacheTokens: cacheTokens}, nil
 	}
 
@@ -517,24 +518,30 @@ func chatStream(ctx context.Context, cfg Config, messages []Message, tools []map
 	for _, i := range order {
 		res.ToolCalls = append(res.ToolCalls, *calls[i])
 	}
-	for i := range res.ToolCalls {
-		if res.ToolCalls[i].ID == "" {
-			res.ToolCalls[i].ID = fmt.Sprintf("call_%d_%d", time.Now().UnixNano()%100000, i)
-		}
-		if res.ToolCalls[i].Type == "" {
-			res.ToolCalls[i].Type = "function"
-		}
-	}
+	fillToolCallDefaults(res.ToolCalls)
 	res.Content = res.contentBuf.String()
-	if res.Finish == "" && !sawDone && res.Content == "" && len(res.ToolCalls) == 0 {
-		// Stream ditutup tanpa jawaban/finish/[DONE] (mis. hanya chunk usage).
-		// Jangan dilaporkan sebagai sukses kosong.
+	if res.Finish == "" && res.Content == "" && len(res.ToolCalls) == 0 {
+		// Stream ditutup tanpa jawaban (termasuk yang hanya berisi usage atau
+		// [DONE] tanpa delta/finish). Jangan dilaporkan sebagai sukses kosong.
 		return res, errors.New("stream berakhir tanpa jawaban dari model (koneksi ditutup sebelum selesai)")
 	}
 	if res.Finish == "" && !sawDone && (res.Content != "" || len(res.ToolCalls) > 0) {
 		res.Truncated = true
 	}
 	return res, nil
+}
+
+// fillToolCallDefaults mengisi ID dan Type tool call yang tidak dikirim
+// provider (berlaku sama untuk jalur SSE maupun non-streaming).
+func fillToolCallDefaults(calls []ToolCall) {
+	for i := range calls {
+		if calls[i].ID == "" {
+			calls[i].ID = fmt.Sprintf("call_%d_%d", time.Now().UnixNano()%100000, i)
+		}
+		if calls[i].Type == "" {
+			calls[i].Type = "function"
+		}
+	}
 }
 
 // sseArgumentsString mengubah raw `arguments` dari SSE menjadi string JSON.

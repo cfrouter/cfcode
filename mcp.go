@@ -44,6 +44,7 @@ var mcpCache struct {
 	errors     map[string]string
 	expires    time.Time
 	refreshing bool
+	gen        int // generasi refresh: hasil refresh lama tidak boleh menimpa cache baru
 }
 
 func mcpErrorsSnapshot() map[string]string {
@@ -65,6 +66,7 @@ func resetMCPCache() {
 	mcpCache.entries = nil
 	mcpCache.expires = time.Time{}
 	mcpCache.refreshing = false
+	mcpCache.gen++
 	mcpCache.mu.Unlock()
 }
 
@@ -99,7 +101,9 @@ func mcpToolSpecs() []toolSpec {
 	refreshing := mcpCache.refreshing
 	if stale && !refreshing {
 		mcpCache.refreshing = true
-		go refreshMCPTools(sig, servers)
+		mcpCache.gen++
+		gen := mcpCache.gen
+		go refreshMCPTools(sig, servers, gen)
 	}
 	mcpCache.mu.Unlock()
 	out := make([]toolSpec, 0, len(entries))
@@ -110,7 +114,7 @@ func mcpToolSpecs() []toolSpec {
 }
 
 // refreshMCPTools memuat daftar tool semua server MCP enabled.
-func refreshMCPTools(sig string, servers []mcpServerConfig) {
+func refreshMCPTools(sig string, servers []mcpServerConfig, gen int) {
 	var entries []mcpToolEntry
 	errs := map[string]string{}
 	for _, srv := range servers {
@@ -141,6 +145,12 @@ func refreshMCPTools(sig string, servers []mcpServerConfig) {
 		}
 	}
 	mcpCache.mu.Lock()
+	if gen != mcpCache.gen {
+		// Config berubah / cache direset saat refresh ini berjalan: hasil usang
+		// tidak boleh menimpa cache yang lebih baru.
+		mcpCache.mu.Unlock()
+		return
+	}
 	mcpCache.sig = sig
 	mcpCache.entries = entries
 	mcpCache.errors = errs
@@ -149,33 +159,51 @@ func refreshMCPTools(sig string, servers []mcpServerConfig) {
 	mcpCache.mu.Unlock()
 }
 
-// mcpCallBySpec mengeksekusi tool MCP berdasarkan nama toolSpec.
+// mcpCallByName mengeksekusi tool MCP berdasarkan nama toolSpec. Cache dipakai
+// dulu (nama tool lengkap → server pastinya, jadi nama server yang berbagi
+// prefix seperti "git" vs "git_labs" tidak tertukar); fallback ke prefix
+// terpanjang bila cache belum terisi.
 func mcpCallByName(ctx context.Context, toolName string, args map[string]any) (string, bool) {
-	servers := enabledMCPServers()
-	for _, srv := range servers {
-		prefix := "mcp_" + sanitizeToolName(srv.Name) + "_"
-		if !strings.HasPrefix(toolName, prefix) {
-			continue
+	mcpCache.mu.Lock()
+	var hit *mcpToolEntry
+	for i := range mcpCache.entries {
+		if mcpCache.entries[i].ToolSpecRow.name == toolName {
+			e := mcpCache.entries[i]
+			hit = &e
+			break
 		}
-		// Cari nama tool asli dari cache (bisa beda karena sanitasi).
-		tool := strings.TrimPrefix(toolName, prefix)
-		mcpCache.mu.Lock()
-		for _, e := range mcpCache.entries {
-			if e.ToolSpecRow.name == toolName {
-				tool = e.Tool.Name
-				break
-			}
-		}
-		mcpCache.mu.Unlock()
+	}
+	mcpCache.mu.Unlock()
+	if hit != nil {
 		cctx, cancel := context.WithTimeout(ctx, 90*time.Second)
 		defer cancel()
-		out, err := mcpCallTool(cctx, srv, tool, args)
+		out, err := mcpCallTool(cctx, hit.Server, hit.Tool.Name, args)
 		if err != nil {
-			return "error: MCP " + srv.Name + ": " + err.Error(), true
+			return "error: MCP " + hit.Server.Name + ": " + err.Error(), true
 		}
 		return out, true
 	}
-	return "", false
+	servers := enabledMCPServers()
+	best := -1
+	bestLen := 0
+	for i := range servers {
+		prefix := "mcp_" + sanitizeToolName(servers[i].Name) + "_"
+		if strings.HasPrefix(toolName, prefix) && len(prefix) > bestLen {
+			best, bestLen = i, len(prefix)
+		}
+	}
+	if best < 0 {
+		return "", false
+	}
+	srv := servers[best]
+	tool := strings.TrimPrefix(toolName, "mcp_"+sanitizeToolName(srv.Name)+"_")
+	cctx, cancel := context.WithTimeout(ctx, 90*time.Second)
+	defer cancel()
+	out, err := mcpCallTool(cctx, srv, tool, args)
+	if err != nil {
+		return "error: MCP " + srv.Name + ": " + err.Error(), true
+	}
+	return out, true
 }
 
 type mcpClient struct {
