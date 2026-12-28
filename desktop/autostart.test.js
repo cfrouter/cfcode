@@ -28,9 +28,9 @@ test("setLinuxAutostart membuat lalu menghapus file .desktop", () => {
 
 test("setLinuxAutostart menimpa Exec saat path berubah (AppImage)", () => {
   const appData = fs.mkdtempSync(path.join(os.tmpdir(), "cfcode-autostart-"));
-  setLinuxAutostart(appData, "/home/a/Downloads/cfcode-0.2.2.AppImage", true);
-  const file = setLinuxAutostart(appData, "/home/a/Downloads/cfcode-0.3.0.AppImage", true);
+  setLinuxAutostart(appData, "/home/a/Downloads/cfcode-0.4.0.AppImage", true);
+  const file = setLinuxAutostart(appData, "/home/a/Downloads/cfcode-0.5.0.AppImage", true);
   const isi = fs.readFileSync(file, "utf8");
-  assert.match(isi, /cfcode-0\.3\.0\.AppImage/);
-  assert.doesNotMatch(isi, /0\.2\.2/);
+  assert.match(isi, /cfcode-0\.5\.0\.AppImage/);
+  assert.doesNotMatch(isi, /0\.4\.0/);
 });

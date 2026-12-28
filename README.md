@@ -67,7 +67,7 @@ curl -fsSL https://raw.githubusercontent.com/cfrouter/cfcode/main/install.sh | s
 irm https://raw.githubusercontent.com/cfrouter/cfcode/main/install.ps1 | iex
 ```
 
-Pin versi: `curl -fsSL https://raw.githubusercontent.com/cfrouter/cfcode/main/install.sh | CFCODE_VERSION=v0.2.2 sh`. Setiap rilis harus menyertakan `SHA256SUMS` dan tanda tangan Ed25519 `SHA256SUMS.sig` (workflow rilis gagal jika `RELEASE_SIGNING_KEY` tidak tersedia). Installer CLI selalu mencocokkan hash; tanda tangan diperiksa bila `SHA256SUMS.sig` tersedia dan `openssl` terpasang. Jalur updater manual Electron menolak lanjut jika manifest/checksum/signature hilang atau tanda tangan tidak valid.
+Pin versi: `curl -fsSL https://raw.githubusercontent.com/cfrouter/cfcode/main/install.sh | CFCODE_VERSION=v0.4.0 sh`. Setiap rilis harus menyertakan `SHA256SUMS` dan tanda tangan Ed25519 `SHA256SUMS.sig` (workflow rilis gagal jika `RELEASE_SIGNING_KEY` tidak tersedia). Installer CLI selalu mencocokkan hash; tanda tangan diperiksa bila `SHA256SUMS.sig` tersedia dan `openssl` terpasang. Jalur updater manual Electron menolak lanjut jika manifest/checksum/signature hilang atau tanda tangan tidak valid.
 
 ### Android (Termux) — tanpa root
 
@@ -164,11 +164,11 @@ Lapor temuan keamanan: [SECURITY.md](SECURITY.md).
 
 ```sh
 # CLI (7 target, termasuk Android/Termux arm64)
-VER=0.2.2 ./scripts/build-cli.sh
+./scripts/build-cli.sh   # versi diambil dari file VERSION
 
 # Desktop (Electron: Windows NSIS + macOS .app zip + Linux deb/AppImage)
 cd desktop && npm install
-VER=0.2.2 ./build_cfgs.sh linux      # atau: win | mac | mac-x64 | all
+./build_cfgs.sh linux      # atau: win | mac | mac-x64 | all (VER dari ../VERSION)
 ```
 
 Prasyarat build desktop di Linux: Go 1.23+, Node 22+, `nsis`, `wine64`, `wine32` (untuk installer Windows).
