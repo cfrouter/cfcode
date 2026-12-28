@@ -161,16 +161,20 @@ img { display: block; }
   overflow: hidden;
 }
 .sb-top { display: flex; align-items: center; gap: 8px; padding: 8px 0 8px 8px; height: 60px; }
+/* Wordmark cfcode mengikuti wordmark cfrouter: sans medium, tracking rapat,
+   diikuti kotak ember kecil di baseline. */
 .brand {
-  display: flex; align-items: center; gap: 6px;
+  display: flex; align-items: baseline; gap: 8px;
   background: transparent; border: none; padding: 0; min-width: 0; flex: 1;
   text-align: left;
 }
-.brand-mark { width: 24px; height: 24px; display: grid; place-items: center; flex: none; }
-.brand-mark img { width: 22px; height: 22px; border-radius: 6px; }
 .brand-name {
-  font-family: var(--font-serif); font-size: 24px; font-weight: 400;
-  letter-spacing: -0.02em; color: var(--label-1);
+  font-family: var(--sans); font-size: 21px; font-weight: 600;
+  letter-spacing: -0.03em; line-height: 1; color: var(--label-1);
+}
+.brand-block {
+  width: 6px; height: 6px; flex: none; margin-bottom: 3px;
+  background: var(--accent-fill);
 }
 
 .icon-btn {

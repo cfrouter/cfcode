@@ -771,14 +771,15 @@ function createSplash() {
          font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","Helvetica Neue",Helvetica,Arial,sans-serif;
          display:flex;flex-direction:column;align-items:center;justify-content:center;gap:14px}
     img{width:104px;height:104px;border-radius:24px}
-    .name{font-family:Georgia,"Times New Roman",serif;font-size:30px;letter-spacing:-.02em;font-weight:400}
+    .name{display:inline-flex;align-items:baseline;gap:10px;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","Helvetica Neue",Helvetica,Arial,sans-serif;font-size:30px;letter-spacing:-.03em;font-weight:600;color:${c.text}}
+    .name i{display:block;width:8px;height:8px;margin-bottom:4px;background:${c.accent}}
     .sub{font-size:12px;color:${c.sub}}
     .bar{width:150px;height:3px;border-radius:2px;background:${c.bar};overflow:hidden}
     .bar i{display:block;width:40%;height:100%;background:${c.accent};animation:slide 1.1s ease-in-out infinite}
     @keyframes slide{0%{transform:translateX(-100%)}100%{transform:translateX(350%)}}
   </style></head><body>
     ${iconDataUri()}
-    <div class="name">cfcode</div>
+    <div class="name">cfcode<i></i></div>
     <div class="sub">menyiapkan ruang kerja…</div>
     <div class="bar"><i></i></div>
   </body></html>`;
