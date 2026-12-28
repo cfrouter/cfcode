@@ -33,6 +33,11 @@ type pendingApproval struct {
 	always bool
 }
 
+type fileReadGrant struct {
+	path    string
+	expires time.Time
+}
+
 type termEntry struct {
 	Cmd    string `json:"cmd"`
 	Output string `json:"output"`
@@ -56,6 +61,8 @@ type webServer struct {
 	allowedHosts  map[string]bool
 	pendingM      sync.Mutex
 	pending       map[string]*pendingApproval
+	readGrantM    sync.Mutex
+	readGrants    map[string]fileReadGrant
 	sseMu         sync.Mutex // ResponseWriter/Flusher tidak aman untuk goroutine ganda
 	// Cache daftar sesi: polling /api/sessions tidak perlu decode ulang file
 	// yang tidak berubah.
@@ -657,6 +664,115 @@ func (s *webServer) handleChat(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+func webReadPath(raw string) (string, error) {
+	p, err := resolvePath(raw)
+	if err == nil {
+		return p, nil
+	}
+	if raw == "" {
+		return "", err
+	}
+	abs, aerr := filepath.Abs(filepath.Clean(raw))
+	if aerr != nil {
+		return "", err
+	}
+	resolved, rerr := filepath.EvalSymlinks(abs)
+	if rerr != nil {
+		return "", err
+	}
+	return resolved, nil
+}
+
+func (s *webServer) handleFileUndo(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, 405, map[string]any{"error": "metode tidak didukung — gunakan POST"})
+		return
+	}
+	var body struct {
+		ID string `json:"undo_id"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10)).Decode(&body); err != nil {
+		writeJSON(w, 400, map[string]any{"error": "body JSON tidak valid"})
+		return
+	}
+	snap, ok := takeFileUndo(body.ID)
+	if !ok {
+		writeJSON(w, 404, map[string]any{"error": "snapshot undo tidak ditemukan atau kedaluwarsa"})
+		return
+	}
+	cur, err := readFileInRootLimit(workspaceRoot(), snap.path, 8<<20)
+	if err != nil {
+		writeJSON(w, 409, map[string]any{"error": "file berubah atau tidak bisa dibaca"})
+		return
+	}
+	if sha256.Sum256(cur) != snap.afterHash {
+		writeJSON(w, 409, map[string]any{"error": "file sudah berubah setelah tool selesai; undo dibatalkan"})
+		return
+	}
+	if !snap.existed {
+		if err := os.Remove(snap.path); err != nil && !os.IsNotExist(err) {
+			writeJSON(w, 500, map[string]any{"error": err.Error()})
+			return
+		}
+	} else if err := writeFileAtomicInRoot(workspaceRoot(), snap.path, snap.before); err != nil {
+		writeJSON(w, 500, map[string]any{"error": err.Error()})
+		return
+	}
+	writeJSON(w, 200, map[string]any{"ok": true, "path": snap.path})
+}
+
+func (s *webServer) issueFileReadGrant(path string) string {
+	id := randID()
+	s.readGrantM.Lock()
+	if s.readGrants == nil {
+		s.readGrants = make(map[string]fileReadGrant)
+	}
+	now := time.Now()
+	for k, g := range s.readGrants {
+		if now.After(g.expires) {
+			delete(s.readGrants, k)
+		}
+	}
+	s.readGrants[id] = fileReadGrant{path: filepath.Clean(path), expires: now.Add(60 * time.Second)}
+	s.readGrantM.Unlock()
+	return id
+}
+
+func (s *webServer) consumeFileReadGrant(id, path string) bool {
+	if id == "" {
+		return false
+	}
+	s.readGrantM.Lock()
+	defer s.readGrantM.Unlock()
+	g, ok := s.readGrants[id]
+	delete(s.readGrants, id)
+	return ok && time.Now().Before(g.expires) && filepath.Clean(path) == g.path
+}
+
+func (s *webServer) handleFileReadGrant(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, 405, map[string]any{"error": "metode tidak didukung — gunakan POST"})
+		return
+	}
+	var body struct {
+		Path string `json:"path"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10)).Decode(&body); err != nil {
+		writeJSON(w, 400, map[string]any{"error": "body JSON tidak valid"})
+		return
+	}
+	full, err := webReadPath(body.Path)
+	if err != nil {
+		writeJSON(w, 400, map[string]any{"error": err.Error()})
+		return
+	}
+	if withinRoot(workspaceRoot(), full) {
+		writeJSON(w, 400, map[string]any{"error": "path masih di dalam workspace"})
+		return
+	}
+	writeJSON(w, 200, map[string]any{"grant": s.issueFileReadGrant(full)})
+}
+
 // handleFiles: daftar isi direktori (untuk panel Files di UI).
 func (s *webServer) handleFiles(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
@@ -668,14 +784,17 @@ func (s *webServer) handleFiles(w http.ResponseWriter, r *http.Request) {
 	if target == "" {
 		target = "."
 	}
-	full, err := resolvePath(target)
+	full, err := webReadPath(target)
 	if err != nil {
 		writeJSON(w, 400, map[string]any{"error": err.Error()})
 		return
 	}
-	if !withinRoot(workspaceRoot(), full) && r.URL.Query().Get("confirm") != "1" {
-		writeJSON(w, 403, map[string]any{"error": "di luar workspace; kirim ulang dengan confirm=1 setelah user menyetujui", "outside": true})
-		return
+	if !withinRoot(workspaceRoot(), full) {
+		grant := r.URL.Query().Get("grant")
+		if !s.consumeFileReadGrant(grant, full) {
+			writeJSON(w, 403, map[string]any{"error": "di luar workspace; minta persetujuan eksplisit", "outside": true})
+			return
+		}
 	}
 	type dirResult struct {
 		entries []os.DirEntry
@@ -754,14 +873,17 @@ func (s *webServer) handleFile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	rel := r.URL.Query().Get("path")
-	full, err := resolvePath(rel)
+	full, err := webReadPath(rel)
 	if err != nil {
 		writeJSON(w, 400, map[string]any{"error": err.Error()})
 		return
 	}
-	if !withinRoot(workspaceRoot(), full) && r.URL.Query().Get("confirm") != "1" {
-		writeJSON(w, 403, map[string]any{"error": "di luar workspace; kirim ulang dengan confirm=1 setelah user menyetujui", "outside": true})
-		return
+	if !withinRoot(workspaceRoot(), full) {
+		grant := r.URL.Query().Get("grant")
+		if !s.consumeFileReadGrant(grant, full) {
+			writeJSON(w, 403, map[string]any{"error": "di luar workspace; minta persetujuan eksplisit", "outside": true})
+			return
+		}
 	}
 	info, err := os.Stat(full)
 	if err != nil {
@@ -1582,6 +1704,8 @@ func serveWeb(cfg Config, addr string) error {
 	mux.HandleFunc("/api/sessions/load", s.handleSessionLoad)
 	mux.HandleFunc("/api/files", s.handleFiles)
 	mux.HandleFunc("/api/file", s.handleFile)
+	mux.HandleFunc("/api/file/read-grant", s.handleFileReadGrant)
+	mux.HandleFunc("/api/file/undo", s.handleFileUndo)
 	mux.HandleFunc("/api/terminals", s.handleTerminals)
 	mux.HandleFunc("/api/backends", s.handleBackends)
 	mux.HandleFunc("/api/connectors", s.handleConnectors)

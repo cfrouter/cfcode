@@ -36,7 +36,7 @@ Di dalam aplikasi: masukkan API key CFrouter (`sk-...`) di **Pengaturan**; dafta
 
 **Profil & pemakaian**: tombol **Profil** di sidebar (atau menu `cfcode → Profil & pemakaian`) menampilkan key termask, bar kuota (terpakai/total, %, sisa, reset), pemakaian hari ini & 7 hari, serta model teratas. Data diambil dari API portal produksi `https://cfrouter.com/usage/api/all` memakai API key produksi (key `.fun`/non-produksi akan menampilkan "tidak tersedia").
 
-**Desktop**: ukuran/posisi jendela diingat, menu **Tentang cfcode**, buka folder workspace dari modal Profil, argumen folder (`cfcode-desktop /path/kerja`), log main process di `userData/cfcode-main.log`, dan pembaruan ditanya dulu sebelum diunduh. **2 sesi**: menu `cfcode → Jendela baru (sesi baru)` (Ctrl+Shift+N) membuka jendela kedua dengan server & percakapan terpisah (maksimal 2); meluncurkan aplikasi lagi saat sudah terbuka juga membuka sesi baru.
+**Desktop**: ukuran/posisi jendela diingat, menu **Tentang cfcode**, buka folder workspace dari modal Profil, argumen folder (`cfcode-desktop /path/kerja`), log main process di `userData/cfcode-main.log`, dan pembaruan ditanya dulu sebelum diunduh. Modal Profil juga menyediakan diagnostik (versi app/server, workspace, status server, lokasi log), salin laporan, dan restart server lokal dengan konfirmasi. Bila server lokal berhenti mendadak, aplikasi menampilkan status dan mencoba recovery otomatis. **2 sesi**: menu `cfcode → Jendela baru (sesi baru)` (Ctrl+Shift+N) membuka jendela kedua dengan server & percakapan terpisah (maksimal 2); meluncurkan aplikasi lagi saat sudah terbuka juga membuka sesi baru.
 
 **Connectors** (sidebar → Connectors): hubungkan **Telegram bot** (token BotFather + daftar Chat ID yang diizinkan), **Discord bot** (token bot + Channel ID/User ID yang diizinkan; gateway WebSocket), dan **MCP servers** (name + command + args; tool muncul sebagai `mcp_<server>_<tool>` dan selalu butuh persetujuan). Pesan masuk dari Telegram/Discord dijalankan lewat agent yang sama; tool mutating ditolak otomatis (harus disetujui di cfcode). Semua konfigurasi di `~/.cfcode/connectors.json` (0600). Bot hanya melayani chat/channel/user yang ada di allowlist.
 
@@ -65,7 +65,7 @@ curl -fsSL https://raw.githubusercontent.com/cfrouter/cfcode/main/install.sh | s
 irm https://raw.githubusercontent.com/cfrouter/cfcode/main/install.ps1 | iex
 ```
 
-Pin versi: `curl -fsSL https://raw.githubusercontent.com/cfrouter/cfcode/main/install.sh | CFCODE_VERSION=v0.2.0 sh`. Setiap rilis harus menyertakan `SHA256SUMS` dan tanda tangan Ed25519 `SHA256SUMS.sig` (workflow rilis gagal jika `RELEASE_SIGNING_KEY` tidak tersedia). Installer CLI selalu mencocokkan hash; tanda tangan diperiksa bila `SHA256SUMS.sig` tersedia dan `openssl` terpasang. Jalur updater manual Electron menolak lanjut jika manifest/checksum/signature hilang atau tanda tangan tidak valid.
+Pin versi: `curl -fsSL https://raw.githubusercontent.com/cfrouter/cfcode/main/install.sh | CFCODE_VERSION=v0.2.1 sh`. Setiap rilis harus menyertakan `SHA256SUMS` dan tanda tangan Ed25519 `SHA256SUMS.sig` (workflow rilis gagal jika `RELEASE_SIGNING_KEY` tidak tersedia). Installer CLI selalu mencocokkan hash; tanda tangan diperiksa bila `SHA256SUMS.sig` tersedia dan `openssl` terpasang. Jalur updater manual Electron menolak lanjut jika manifest/checksum/signature hilang atau tanda tangan tidak valid.
 
 ### Android (Termux) — tanpa root
 
@@ -156,11 +156,11 @@ Lapor temuan keamanan: [SECURITY.md](SECURITY.md).
 
 ```sh
 # CLI (7 target, termasuk Android/Termux arm64)
-VER=0.2.0 ./scripts/build-cli.sh
+VER=0.2.1 ./scripts/build-cli.sh
 
 # Desktop (Electron: Windows NSIS + macOS .app zip + Linux deb/AppImage)
 cd desktop && npm install
-VER=0.2.0 ./build_cfgs.sh linux      # atau: win | mac | mac-x64 | all
+VER=0.2.1 ./build_cfgs.sh linux      # atau: win | mac | mac-x64 | all
 ```
 
 Prasyarat build desktop di Linux: Go 1.23+, Node 22+, `nsis`, `wine64`, `wine32` (untuk installer Windows).

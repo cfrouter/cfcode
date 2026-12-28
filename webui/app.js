@@ -271,7 +271,9 @@ function addToolCard(ctx, name, args, backend) {
   d.querySelector('.t-args').textContent = (args || '').replace(/\s+/g, ' ').slice(0, 140);
   ctx.bubble.appendChild(d);
   ctx.toolCount++;
-  const card = { el: d, state: d.querySelector('.t-state'), pre: d.querySelector('pre'), name, backend: backend || '' };
+  let parsedArgs = {};
+  try { parsedArgs = typeof args === 'string' ? JSON.parse(args) : (args || {}); } catch (_) {}
+  const card = { el: d, state: d.querySelector('.t-state'), pre: d.querySelector('pre'), name, backend: backend || '', args: parsedArgs };
   ctx.lastTool = card;
   ctx.toolsByBackend = ctx.toolsByBackend || {};
   ctx.toolsByBackend[card.backend] = card;
@@ -522,13 +524,26 @@ function handleEvent(ctx, ev) {
     case 'tool_result': {
       const card = (ev.backend && ctx.toolsByBackend && ctx.toolsByBackend[ev.backend]) || ctx.lastTool;
       if (card) {
+        if (ev.args) { try { card.args = JSON.parse(ev.args); } catch (_) {} }
         card.pre.textContent += (card.pre.textContent ? '\n' : '') + (ev.output || '');
         card.el.classList.add('ok');
         card.state.textContent = 'selesai';
+        const undoID = card.args && card.args._undo && card.args._undo.undo_id ? String(card.args._undo.undo_id) : '';
+        if (undoID && (card.name === 'write_file' || card.name === 'edit_file')) {
+          const action = document.createElement('button');
+          action.className = 'btn ghost sm'; action.textContent = 'Undo perubahan';
+          action.onclick = async () => {
+            if (!confirm('Pulihkan file ini ke isi sebelum perubahan?\\n' + String(card.args.path || ''))) return;
+            try {
+              const r = await fetch('/api/file/undo', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ undo_id: undoID }) });
+              const j = await r.json(); if (!r.ok) throw new Error(j.error || 'Undo gagal');
+              action.disabled = true; action.textContent = 'Dipulihkan'; toast('File dipulihkan');
+            } catch (e) { toast(e.message || 'Undo gagal'); }
+          };
+          card.el.appendChild(action);
+        }
       }
-      setRunning(ctx, 'Menganalisis permintaan');
-      scrollBottom();
-      break;
+      setRunning(ctx, 'Menganalisis permintaan'); scrollBottom(); break;
     }
     case 'tool_denied':
       if (ctx.lastTool) { ctx.lastTool.el.classList.add('denied'); ctx.lastTool.state.textContent = 'ditolak'; }
@@ -1264,6 +1279,7 @@ function renderProfile(u) {
     $('#pf7d').textContent = '—';
     $('#pfTotal').textContent = '—';
     note.textContent = (u && u.reason) || '';
+    const diag = $('#pfDiag'); if (diag) diag.innerHTML = '';
     return;
   }
   const q = u.quota;
@@ -1307,9 +1323,6 @@ function renderProfile(u) {
   if (tokEl) {
     tokEl.textContent = 'Token: ' + fmtInt(u.tokens_in) + ' masuk · ' + fmtInt(u.tokens_out) + ' keluar · ' + fmtInt(u.tokens_cached) + ' cache';
   }
-  const upd = u.fetched_at ? 'Diperbarui ' + new Date(u.fetched_at).toLocaleString() : '';
-  const blockNote = u.blocked && u.reason ? 'Akses dibatasi: ' + u.reason : '';
-  note.textContent = [blockNote, upd].filter(Boolean).join(' · ');
 }
 
 async function loadUsage(fresh) {
@@ -1322,6 +1335,19 @@ async function loadUsage(fresh) {
   } catch (e) {
     renderProfile({ available: false, reason: 'Gagal memuat pemakaian: ' + e.message });
   }
+}
+
+async function loadDesktopDiagnostics() {
+  const diag = $('#pfDiag'); if (!diag) return;
+  diag.innerHTML='';
+  const title=document.createElement('div'); title.className='section-label'; title.textContent='Diagnostik Desktop'; diag.appendChild(title);
+  if (!window.cfcodeDesktop?.diagnostics) { diag.classList.add('hidden'); return; }
+  diag.classList.remove('hidden');
+  const d=await window.cfcodeDesktop.diagnostics();
+  for (const [label,value] of [['Aplikasi',d.app_version],['Server lokal',d.server_version],['Workspace',d.workspace],['Status',d.server_status],['Log',d.log_path]]) { const row=document.createElement('div'); row.className='diag-row'; const b=document.createElement('b'); b.textContent=label; const v=document.createElement('span'); v.textContent=String(value||'—'); row.append(b,v); diag.appendChild(row); }
+  const actions=document.createElement('div'); actions.className='diag-actions'; const copy=document.createElement('button'); copy.className='btn ghost'; copy.textContent='Salin laporan'; copy.onclick=async()=>{try{await navigator.clipboard.writeText(JSON.stringify(d,null,2));toast('Laporan diagnostik disalin')}catch(_){toast('Gagal menyalin laporan')}}; actions.appendChild(copy);
+  if(window.cfcodeDesktop.restartServer){const restart=document.createElement('button');restart.className='btn ghost';restart.textContent='Restart server lokal';restart.onclick=async()=>{if(!confirm('Restart server lokal? Permintaan berjalan akan terhenti.'))return;try{const r=await window.cfcodeDesktop.restartServer();toast(r?.ok?'Server lokal direstart':(r?.error||'Restart gagal'))}catch(e){toast(e.message||'Restart gagal')}};actions.appendChild(restart)}
+  diag.appendChild(actions);
 }
 
 function openProfile() {
@@ -1339,6 +1365,7 @@ function openProfile() {
   const b3 = $('#pfUpdate');
   if (b3) b3.classList.toggle('hidden', !(window.cfcodeDesktop && window.cfcodeDesktop.updates));
   loadUsage(true);
+  loadDesktopDiagnostics().catch((e) => toast(e.message || 'Gagal memuat diagnostik'));
 }
 
 function closeProfile() {
@@ -1380,6 +1407,11 @@ document.addEventListener('focusin', (e) => {
 if ($('#profileBtn')) $('#profileBtn').onclick = () => { closeSidebarMobile(); openProfile(); };
 if ($('#profileClose')) $('#profileClose').onclick = closeProfile;
 if ($('#profileClose2')) $('#profileClose2').onclick = closeProfile;
+if (window.cfcodeDesktop?.onServerStatus) window.cfcodeDesktop.onServerStatus((st) => {
+  const banner=$('#desktopStatus'); if(!banner) return;
+  banner.classList.toggle('hidden', st.status === 'recovered'); banner.textContent=st.message || 'Server lokal terputus';
+  if(st.status === 'recovered') toast(st.message || 'Server tersambung kembali');
+});
 if ($('#pfRefresh')) $('#pfRefresh').onclick = () => loadUsage(true);
 if ($('#pfOpenFolder')) $('#pfOpenFolder').onclick = async () => {
   try {
@@ -1553,10 +1585,15 @@ async function loadFiles(path, confirmed) {
   els.rpList.classList.remove('hidden');
   els.rpFiles.querySelectorAll('.rp-back').forEach((b) => b.remove());
   try {
-    const q = 'path=' + encodeURIComponent(path || '') + (confirmed ? '&confirm=1' : '');
+    const q = 'path=' + encodeURIComponent(path || '') + (confirmed ? '&grant=' + encodeURIComponent(confirmed) : '');
     const j = await (await fetch('/api/files?' + q)).json();
     if (j.outside) {
-      if (confirm('Folder di luar workspace. Tetap buka?\n' + (path || '.'))) return loadFiles(path, true);
+      if (confirm('Folder di luar workspace. Tetap buka?\n' + (path || '.'))) {
+        const g = await fetch('/api/file/read-grant', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ path: path || '.' }) });
+        const gj = await g.json();
+        if (g.ok && gj.grant) return loadFiles(path, gj.grant);
+        toast(gj.error || 'Persetujuan gagal');
+      }
       els.rpPath.textContent = 'Di luar workspace (dibatalkan)';
       return;
     }
@@ -1587,10 +1624,15 @@ async function loadFiles(path, confirmed) {
 
 async function previewFile(path, confirmed) {
   try {
-    const q = 'path=' + encodeURIComponent(path) + (confirmed ? '&confirm=1' : '');
+    const q = 'path=' + encodeURIComponent(path) + (confirmed ? '&grant=' + encodeURIComponent(confirmed) : '');
     const j = await (await fetch('/api/file?' + q)).json();
     if (j.outside) {
-      if (confirm('File di luar workspace. Tetap buka?\n' + path)) return previewFile(path, true);
+      if (confirm('File di luar workspace. Tetap buka?\n' + path)) {
+        const g = await fetch('/api/file/read-grant', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ path }) });
+        const gj = await g.json();
+        if (g.ok && gj.grant) return previewFile(path, gj.grant);
+        toast(gj.error || 'Persetujuan gagal');
+      }
       return toast('Dibatalkan');
     }
     if (j.error) return toast(j.error);

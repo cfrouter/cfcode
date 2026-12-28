@@ -1,10 +1,10 @@
 {
   "name": "cfcode",
   "productName": "cfcode",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "cfcode \u2014 Coding agent untuk CFrouter (aplikasi desktop)",
   "main": "main.js",
-  "author": "CFrouter",
+  "author": "CFrouter <cfrouter@users.noreply.github.com>",
   "homepage": "https://cfrouter.com",
   "desktopName": "cfcode.desktop",
   "license": "MIT",

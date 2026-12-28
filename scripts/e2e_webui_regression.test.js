@@ -64,7 +64,13 @@ async function openApp() {
         };
         break;
       case '/api/usage':
-        payload = { available: false, reason: 'not configured' };
+        payload = { available: true, quota: { used: 0, quota: 100 }, today: {}, last_7d: {}, models: [] };
+        break;
+      case '/api/file/undo':
+        payload = { ok: true, path: '/tmp/workspace/demo.txt' };
+        break;
+      case '/api/desktop/diagnostics':
+        payload = { app_version: '0.2.1', server_version: '0.2.1', workspace: '/tmp/workspace', server_status: 'berjalan', log_path: '/tmp/cfcode.log' };
         break;
       default:
         payload = {};
@@ -87,6 +93,21 @@ test.after(async () => {
   if (browser) await browser.close();
   if (server) await new Promise((resolve) => server.close(resolve));
 });
+
+test('desktop diagnostics and update handlers are visible without Web API', async () => {
+  const page = await openApp();
+  let diagnosticsCalled = false;
+  await page.exposeFunction('__cfDiagnostics', () => { diagnosticsCalled = true; return { app_version: '0.2.1', server_version: '0.2.1', workspace: '/tmp/workspace', server_status: 'berjalan', log_path: '/tmp/cfcode.log' }; });
+  await page.evaluate(() => { window.cfcodeDesktop = { diagnostics: () => window.__cfDiagnostics(), restartServer: async () => ({ ok: true }) }; });
+  try {
+    await page.locator('#profileBtn').click();
+    await page.waitForFunction(() => !document.querySelector('#profileModal').classList.contains('hidden'));
+    assert.match(await page.locator('#pfDiag').innerText(), /Server lokal[\s\S]*0\.2\.1/);
+    assert.match(await page.locator('#pfDiag').innerText(), /Restart server lokal/);
+    assert.equal(diagnosticsCalled, true);
+  } finally { await page.close(); }
+});
+
 
 test('profile focus, connector labels, session context reset, and automation error state', async () => {
   const page = await openApp();

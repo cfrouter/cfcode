@@ -280,12 +280,32 @@ func runAgent(ctx context.Context, cfg Config, msgs *[]Message, approve Approver
 				toolStart := time.Now()
 				output = execToolCtx(ctx, tc.Function.Name, args)
 				stats.ToolMs += time.Since(toolStart).Milliseconds()
+				if emit != nil && (tc.Function.Name == "write_file" || tc.Function.Name == "edit_file") && !strings.HasPrefix(strings.TrimSpace(output), "error:") {
+					if rec, ok := args["_undo"].(map[string]any); ok {
+						for k, v := range rec {
+							if _, exists := args[k]; !exists {
+								args[k] = v
+							}
+						}
+						if id, ok := rec["undo_id"].(string); ok {
+							var parsed map[string]any
+							if json.Unmarshal([]byte(tc.Function.Arguments), &parsed) == nil {
+								parsed["undo_id"] = id
+								if b, err := json.Marshal(parsed); err == nil {
+									tc.Function.Arguments = string(b)
+								}
+							}
+						}
+					}
+				}
 			}
 			output = truncate(output, maxToolOutput)
 			// Redaksi rahasia sebelum dikirim ke UI & riwayat (dan upstream).
 			output = redactSecrets(output)
 			if emit != nil {
-				emit("tool_result", map[string]any{"name": tc.Function.Name, "output": truncate(output, 4000)})
+				argsForUI, _ := json.Marshal(args)
+				safeArgs := redactSecrets(string(argsForUI))
+				emit("tool_result", map[string]any{"name": tc.Function.Name, "args": safeArgs, "output": truncate(output, 4000)})
 			}
 			*msgs = append(*msgs, Message{Role: "tool", ToolCallID: tc.ID, Name: tc.Function.Name, Content: output})
 		}

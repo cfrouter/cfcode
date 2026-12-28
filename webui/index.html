@@ -133,6 +133,7 @@
         </div>
         <div class="rp-body" id="rpFiles">
           <div class="rp-path" id="rpPath"></div>
+          <div class="rp-changes" id="rpChanges"></div>
           <div class="rp-list" id="rpList"></div>
           <pre class="rp-preview hidden" id="rpPreview"></pre>
         </div>
@@ -293,6 +294,7 @@
       <div class="section-label">Model teratas</div>
       <div class="prof-models" id="pfModels"></div>
       <p class="muted small" id="pfNote"></p>
+      <div class="profile-diag" id="pfDiag" aria-live="polite"></div>
     </div>
     <div class="modal-foot">
       <button class="btn ghost hidden" id="pfUpdate">Periksa pembaruan</button>
@@ -305,6 +307,7 @@
   </div>
 </div>
 
+<div id="desktopStatus" class="desktop-status hidden" role="status" aria-live="assertive"></div>
 <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
 <script src="/app.js"></script>
 </body>

@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -835,6 +836,39 @@ func atomicWrite(p string, data []byte) error {
 	return nil
 }
 
+type fileUndoSnapshot struct {
+	path      string
+	before    []byte
+	existed   bool
+	afterHash [32]byte
+	expires   time.Time
+}
+
+var fileUndoMu sync.Mutex
+var fileUndoSnapshots = map[string]fileUndoSnapshot{}
+
+func registerFileUndo(path string, before []byte, existed bool, after []byte) string {
+	id := randID()
+	fileUndoMu.Lock()
+	defer fileUndoMu.Unlock()
+	now := time.Now()
+	for k, v := range fileUndoSnapshots {
+		if now.After(v.expires) {
+			delete(fileUndoSnapshots, k)
+		}
+	}
+	fileUndoSnapshots[id] = fileUndoSnapshot{path: path, before: append([]byte(nil), before...), existed: existed, afterHash: sha256.Sum256(after), expires: now.Add(30 * time.Minute)}
+	return id
+}
+
+func takeFileUndo(id string) (fileUndoSnapshot, bool) {
+	fileUndoMu.Lock()
+	defer fileUndoMu.Unlock()
+	v, ok := fileUndoSnapshots[id]
+	delete(fileUndoSnapshots, id)
+	return v, ok && time.Now().Before(v.expires)
+}
+
 func toolWriteFile(args map[string]any) string {
 	p, err := resolvePath(argString(args, "path"))
 	if err != nil {
@@ -848,9 +882,32 @@ func toolWriteFile(args map[string]any) string {
 	if !ok {
 		return "error: argumen content harus string"
 	}
-	if err := writeFileAtomicInRoot(workspaceRoot(), p, []byte(content)); err != nil {
+	root := workspaceRoot()
+	if !withinRoot(root, p) && !fullAccessEnabled() {
+		return "error: path di luar workspace"
+	}
+	var before []byte
+	existed := false
+	if info, serr := os.Stat(p); serr == nil {
+		if !info.Mode().IsRegular() {
+			return "error: bukan file biasa"
+		}
+		if info.Size() > 8<<20 {
+			return "error: file terlalu besar untuk undo snapshot"
+		}
+		before, err = readFileInRootLimit(root, p, 8<<20)
+		if err != nil {
+			return "error: " + err.Error()
+		}
+		existed = true
+	} else if !os.IsNotExist(serr) {
+		return "error: " + serr.Error()
+	}
+	if err := writeFileAtomicInRoot(root, p, []byte(content)); err != nil {
 		return "error: " + err.Error()
 	}
+	undoID := registerFileUndo(p, before, existed, []byte(content))
+	args["_undo"] = map[string]any{"undo_id": undoID}
 	return fmt.Sprintf("ok: menulis %s (%d byte)", p, len(content))
 }
 
@@ -893,14 +950,17 @@ func toolEditFile(args map[string]any) string {
 	if count > 1 && !argBool(args, "replace_all") {
 		return fmt.Sprintf("error: old_string muncul %d kali; perpanjang konteks atau pakai replace_all", count)
 	}
+	newText := text
 	if argBool(args, "replace_all") {
-		text = strings.ReplaceAll(text, oldS, newS)
+		newText = strings.ReplaceAll(text, oldS, newS)
 	} else {
-		text = strings.Replace(text, oldS, newS, 1)
+		newText = strings.Replace(text, oldS, newS, 1)
 	}
-	if err := writeFileAtomicInRoot(workspaceRoot(), p, []byte(text)); err != nil {
+	if err := writeFileAtomicInRoot(workspaceRoot(), p, []byte(newText)); err != nil {
 		return "error: " + err.Error()
 	}
+	undoID := registerFileUndo(p, b, true, []byte(newText))
+	args["_undo"] = map[string]any{"undo_id": undoID}
 	return fmt.Sprintf("ok: %d penggantian di %s", count, p)
 }
 

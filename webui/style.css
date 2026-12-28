@@ -764,3 +764,6 @@ button.backend-chip:hover { background: var(--hover); }
 .ub-bar { height: 6px; border-radius: 999px; background: var(--active); overflow: hidden; }
 .ub-bar i { display: block; height: 100%; width: 0; background: var(--accent-fill); transition: width .2s ease; }
 .ub-actions { display: flex; gap: 6px; }
+
+.profile-diag{margin-top:16px;padding:12px;border:1px solid var(--border-l2);border-radius:var(--r-md);background:var(--bg-layer-2)}.diag-row{display:flex;justify-content:space-between;gap:12px;padding:5px 0;font-size:12px}.diag-row span{overflow-wrap:anywhere;text-align:right;color:var(--text-muted)}.diag-actions{display:flex;gap:8px;flex-wrap:wrap;margin-top:10px}
+.desktop-status{position:fixed;z-index:100;top:10px;left:50%;transform:translateX(-50%);max-width:min(720px,calc(100vw - 24px));padding:10px 14px;border:1px solid var(--border-l2);border-radius:12px;background:var(--bg-layer-2);box-shadow:0 8px 28px #0003;color:var(--text);font-size:13px}.profile-diag{margin-top:16px;padding:12px;border:1px solid var(--border-l2);border-radius:var(--r-md);background:var(--bg-layer-2)}.diag-row{display:flex;justify-content:space-between;gap:12px;padding:5px 0;font-size:12px}.diag-row span{overflow-wrap:anywhere;text-align:right;color:var(--text-muted)}.diag-actions{display:flex;gap:8px;flex-wrap:wrap;margin-top:10px}

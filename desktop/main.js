@@ -550,6 +550,16 @@ function waitExit(proc, ms) {
 // Hentikan satu proses server: SIGTERM lalu SIGKILL bila perlu.
 // expectedStop menandai proses itu memang dihentikan sengaja (bukan crash),
 // supaya listener exit-nya tidak memicu dialog error/app.quit.
+function readLocalServerVersion(sess) {
+  return new Promise((resolve, reject) => {
+    const req = http.get({ hostname: "127.0.0.1", port: sess.port, path: "/api/config", headers: { "X-Cfcode-Token": sess.token }, timeout: 2500 }, (res) => {
+      let body = ""; res.setEncoding("utf8"); res.on("data", (chunk) => { body += chunk; if (body.length > 65536) req.destroy(new Error("respons diagnostik terlalu besar")); });
+      res.on("end", () => { if (res.statusCode !== 200) return reject(new Error("HTTP " + res.statusCode)); try { const j = JSON.parse(body); resolve(String(j.version || "tidak diketahui")); } catch (_) { reject(new Error("respons versi tidak valid")); } });
+    });
+    req.on("timeout", () => req.destroy(new Error("timeout"))); req.on("error", reject);
+  });
+}
+
 async function stopServerProc(proc, expectedStop = true) {
   if (!proc) return;
   if (expectedStop) proc.expectedStop = true;
@@ -596,8 +606,16 @@ async function spawnServer(ws, preferSavedPort, connectorsEnabled = false) {
     if (shuttingDown) return;
     log("server sesi berhenti tak terduga (exit " + code + ")");
     if (sess.win && !sess.win.isDestroyed()) {
-      dialog.showErrorBox("cfcode", "Proses cfcode berhenti (exit " + code + ").\nLog: " + logFile);
-      sess.win.close();
+      sess.serverStopped = true;
+      try { sess.win.webContents.send("cfcode:server-status", { status: "stopped", code, message: "Server lokal berhenti" }); } catch (_) {}
+      const timer = setTimeout(async () => {
+        if (shuttingDown || sess.proc !== proc || !sess.serverStopped) return;
+        if (await restartSession(sess, sess.workspace)) {
+          sess.serverStopped = false;
+          try { sess.win.webContents.send("cfcode:server-status", { status: "recovered", message: "Server lokal tersambung kembali" }); } catch (_) {}
+        }
+      }, 900);
+      if (timer.unref) timer.unref();
     } else if (sessions.length <= 1) {
       app.quit();
     }
@@ -925,6 +943,20 @@ if (!gotLock) {
     ipcMain.handle("cfcode:open-workspace", async (ev) => {
       const sess = sessions.find((s) => s.win && s.win.webContents === ev.sender);
       return shell.openPath((sess && sess.workspace) || workspaceDir());
+    });
+    ipcMain.handle("cfcode:diagnostics", async (ev) => {
+      const sess = sessions.find((s) => s.win && s.win.webContents === ev.sender);
+      if (!sess) return { app_version: app.getVersion(), server_status: "tidak ada sesi" };
+      let serverVersion = "tidak diketahui";
+      try { serverVersion = await readLocalServerVersion(sess); } catch (e) { serverVersion = "gagal diperiksa: " + e.message; }
+      const running = !!(sess.proc && sess.proc.exitCode === null && sess.proc.signalCode === null);
+      return { app_version: app.getVersion(), server_version: serverVersion, workspace: sess.workspace, server_status: running ? "berjalan" : "berhenti", log_path: mainLogFile() + " · " + openLogFile() };
+    });
+    ipcMain.handle("cfcode:restart-server", async (ev) => {
+      const sess = sessions.find((s) => s.win && s.win.webContents === ev.sender);
+      if (!sess) return { ok: false, error: "sesi tidak ditemukan" };
+      try { const ok = await restartSession(sess, sess.workspace || workspaceDir()); return ok ? { ok: true } : { ok: false, error: "restart server lokal gagal—lihat log desktop" }; }
+      catch (e) { return { ok: false, error: e.message || "restart gagal" }; }
     });
     ipcMain.handle("cfcode:update-status", async () => updateState);
     ipcMain.handle("cfcode:update-check", async () => {

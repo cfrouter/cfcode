@@ -124,6 +124,101 @@ func TestConfigReadDuringChatNoRace(t *testing.T) {
 }
 
 // Redaksi tidak boleh merusak kata biasa yang mengandung "sk-" (mis. task-manager).
+func TestFileUndoRestoresOnlyUnchangedResult(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("HOME", root)
+	path := filepath.Join(root, "changed.txt")
+	before := []byte("before")
+	after := []byte("after")
+	if err := os.WriteFile(path, after, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	id := registerFileUndo(path, before, true, after)
+	s, _ := newTestWeb(t)
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/file/undo", s.handleFileUndo)
+	h := s.securityMiddleware(mux)
+	w := reqWeb(h, "POST", "/api/file/undo", `{"undo_id":"`+id+`"}`)
+	if w.Code != 200 {
+		t.Fatalf("undo code=%d body=%s", w.Code, w.Body.String())
+	}
+	got, err := os.ReadFile(path)
+	if err != nil || string(got) != "before" {
+		t.Fatalf("restore got=%q err=%v", got, err)
+	}
+	w = reqWeb(h, "POST", "/api/file/undo", `{"undo_id":"`+id+`"}`)
+	if w.Code != 404 {
+		t.Fatalf("undo replay code=%d", w.Code)
+	}
+}
+
+func TestFileUndoRejectsChangedFile(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("HOME", root)
+	path := filepath.Join(root, "changed.txt")
+	_ = os.WriteFile(path, []byte("after"), 0o600)
+	id := registerFileUndo(path, []byte("before"), true, []byte("after"))
+	_ = os.WriteFile(path, []byte("newer"), 0o600)
+	s, _ := newTestWeb(t)
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/file/undo", s.handleFileUndo)
+	h := s.securityMiddleware(mux)
+	w := reqWeb(h, "POST", "/api/file/undo", `{"undo_id":"`+id+`"}`)
+	if w.Code != 409 {
+		t.Fatalf("changed file undo code=%d body=%s", w.Code, w.Body.String())
+	}
+}
+
+func TestReadGrantForOutsideFileIsSingleUse(t *testing.T) {
+	s, _ := newTestWeb(t)
+	outside := filepath.Join(t.TempDir(), "private.txt")
+	if err := os.WriteFile(outside, []byte("secret"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/files", s.handleFiles)
+	mux.HandleFunc("/api/file", s.handleFile)
+	mux.HandleFunc("/api/file/read-grant", s.handleFileReadGrant)
+	h := s.securityMiddleware(mux)
+	if w := reqWeb(h, "GET", "/api/file?path="+outside+"&confirm=1", ""); w.Code != 403 {
+		t.Fatalf("confirm legacy harus ditolak: %d %s", w.Code, w.Body.String())
+	}
+	w := reqWeb(h, "POST", "/api/file/read-grant", `{"path":"`+outside+`"}`)
+	if w.Code != 200 {
+		t.Fatalf("grant code=%d %s", w.Code, w.Body.String())
+	}
+	var grant struct {
+		Grant string `json:"grant"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &grant); err != nil || grant.Grant == "" {
+		t.Fatalf("grant invalid: %s", w.Body.String())
+	}
+	w = reqWeb(h, "GET", "/api/file?path="+outside+"&grant="+grant.Grant, "")
+	if w.Code != 200 || !strings.Contains(w.Body.String(), `"content":"secret"`) {
+		t.Fatalf("approved read failed: %d %s", w.Code, w.Body.String())
+	}
+	w = reqWeb(h, "GET", "/api/file?path="+outside+"&grant="+grant.Grant, "")
+	if w.Code != 403 {
+		t.Fatalf("grant harus satu kali: %d %s", w.Code, w.Body.String())
+	}
+}
+
+func TestReadGrantCannotAuthorizeDifferentPath(t *testing.T) {
+	s, _ := newTestWeb(t)
+	dir := t.TempDir()
+	a := filepath.Join(dir, "a.txt")
+	b := filepath.Join(dir, "b.txt")
+	_ = os.WriteFile(a, []byte("a"), 0o600)
+	_ = os.WriteFile(b, []byte("b"), 0o600)
+	grant := s.issueFileReadGrant(a)
+	if s.consumeFileReadGrant(grant, b) {
+		t.Fatal("grant path mismatch diterima")
+	}
+	if s.consumeFileReadGrant(grant, a) {
+		t.Fatal("grant mismatch harus menghabiskan token")
+	}
+}
+
 func TestRedactSecretsDoesNotOverredact(t *testing.T) {
 	in := "buka task-manager dan disk-usage; ada risk-free juga"
 	out := redactSecrets(in)
