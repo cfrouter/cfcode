@@ -569,7 +569,12 @@ button.backend-chip:hover { background: var(--hover); }
 .plugin-row .p-info small { font-size: 11.5px; color: var(--label-3); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .plugin-row .p-meta { font: 11px var(--mono); color: var(--label-3); }
 .small { font-size: 12px; }
-.modal-foot { display: flex; justify-content: flex-end; gap: 8px; padding: 12px 24px 20px; }
+.modal-foot { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 8px; padding: 12px 24px 20px; }
+/* Footer modal profil: tombol desktop (kiri) + aksi (kanan) boleh turun baris
+   di layar sempit supaya tidak ada tombol yang keluar dari kartu. */
+.foot-side { display: flex; flex-wrap: wrap; gap: 8px; min-width: 0; }
+.foot-actions { display: flex; gap: 8px; margin-left: auto; }
+.foot-side .btn, .foot-actions .btn { flex: none; }
 .btn {
   height: 36px; padding: 0 16px; border-radius: var(--r-md);
   border: 0.5px solid var(--border-l3); background: transparent; color: var(--label-1);

@@ -1,4 +1,4 @@
-const CACHE = 'cfcode-shell-v32';
+const CACHE = 'cfcode-shell-v33';
 const SHELL = ['/index.html', '/style.css', '/app.js', '/manifest.json', '/icon.svg', '/icon-192.png', '/icon-512.png', '/apple-touch-icon.png', '/fonts/instrument-serif.woff2'];
 
 // Asset URL di index.html membawa ?v=<hash> (ditulis server). Ambil URL aset
