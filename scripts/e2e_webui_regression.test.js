@@ -70,7 +70,7 @@ async function openApp() {
         payload = { ok: true, path: '/tmp/workspace/demo.txt' };
         break;
       case '/api/desktop/diagnostics':
-        payload = { app_version: '0.4.0', server_version: '0.4.0', workspace: '/tmp/workspace', server_status: 'berjalan', log_path: '/tmp/cfcode.log' };
+        payload = { app_version: '0.2.2', server_version: '0.2.2', workspace: '/tmp/workspace', server_status: 'berjalan', log_path: '/tmp/cfcode.log' };
         break;
       default:
         payload = {};

@@ -67,7 +67,7 @@ curl -fsSL https://raw.githubusercontent.com/cfrouter/cfcode/main/install.sh | s
 irm https://raw.githubusercontent.com/cfrouter/cfcode/main/install.ps1 | iex
 ```
 
-Pin versi: `curl -fsSL https://raw.githubusercontent.com/cfrouter/cfcode/main/install.sh | CFCODE_VERSION=v0.4.0 sh`. Setiap rilis harus menyertakan `SHA256SUMS` dan tanda tangan Ed25519 `SHA256SUMS.sig` (workflow rilis gagal jika `RELEASE_SIGNING_KEY` tidak tersedia). Installer CLI selalu mencocokkan hash; tanda tangan diperiksa bila `SHA256SUMS.sig` tersedia dan `openssl` terpasang. Jalur updater manual Electron menolak lanjut jika manifest/checksum/signature hilang atau tanda tangan tidak valid.
+Pin versi: `curl -fsSL https://raw.githubusercontent.com/cfrouter/cfcode/main/install.sh | CFCODE_VERSION=v0.2.2 sh`. Setiap rilis harus menyertakan `SHA256SUMS` dan tanda tangan Ed25519 `SHA256SUMS.sig` (workflow rilis gagal jika `RELEASE_SIGNING_KEY` tidak tersedia). Installer CLI selalu mencocokkan hash; tanda tangan diperiksa bila `SHA256SUMS.sig` tersedia dan `openssl` terpasang. Jalur updater manual Electron menolak lanjut jika manifest/checksum/signature hilang atau tanda tangan tidak valid.
 
 ### Android (Termux) — tanpa root
 
