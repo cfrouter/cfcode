@@ -493,7 +493,7 @@ async function handleSlashCommand(raw) {
         'model: ' + (c.model || '-'),
         'versi: ' + (c.version || '-'),
         'workspace: ' + (c.workspace || '-'),
-        'mode izin: ' + permModeOf(c),
+        'mode izin: ' + ({ penuh: 'Full Access', otomatis: 'Approve for Me', tanya: 'Ask' }[permModeOf(c)] || permModeOf(c)),
         'mode rencana: ' + (state.planMode ? 'aktif' : 'nonaktif'),
         'konteks: ~' + fmtExact((state.live.ctx && state.live.ctx.tokens) || 0) + ' / ' + fmtExact((state.live.ctx && state.live.ctx.limit) || 0),
         'goal: ' + (state.goal ? state.goal.text : '-'),
@@ -530,7 +530,7 @@ function permModeOf(cfg) {
 function renderPermPill() {
   if (!els.modePill) return;
   const m = permModeOf(state.config);
-  els.modePill.textContent = m === 'penuh' ? 'Penuh' : m === 'otomatis' ? 'Otomatis' : 'Tanya';
+  els.modePill.textContent = m === 'penuh' ? 'Full Access' : m === 'otomatis' ? 'Approve for Me' : 'Ask';
   els.modePill.classList.toggle('active', m !== 'tanya');
 }
 async function cyclePermMode() {
@@ -541,7 +541,7 @@ async function cyclePermMode() {
       : { auto_approve: false, full_access: false };
   const ok = await saveConfig(patch);
   renderPermPill();
-  if (ok) toast('Mode izin: ' + (next === 'penuh' ? 'Penuh (akses penuh + auto-approve)' : next === 'otomatis' ? 'Otomatis (auto-approve)' : 'Tanya (konfirmasi tiap aksi)'));
+  if (ok) toast('Mode izin: ' + (next === 'penuh' ? 'Full Access (akses penuh + auto-approve)' : next === 'otomatis' ? 'Approve for Me (auto-approve)' : 'Ask (konfirmasi tiap aksi)'));
 }
 
 async function runShellShortcut(raw) {
@@ -1135,9 +1135,34 @@ async function loadSessions() {
   } catch (_) {}
 }
 
+const ARCHIVE_KEY = 'cfcode-archived-v1';
+function loadArchived() {
+  try {
+    const j = JSON.parse(localStorage.getItem(ARCHIVE_KEY) || '{}');
+    return j && typeof j === 'object' && !Array.isArray(j) ? j : {};
+  } catch (_) { return {}; }
+}
+function saveArchived(a) { try { localStorage.setItem(ARCHIVE_KEY, JSON.stringify(a)); } catch (_) {} }
+function archiveSession(s) {
+  const a = loadArchived();
+  a[s.name] = { title: s.title || s.name, at: new Date().toISOString() };
+  saveArchived(a);
+  if (state.activeSession === s.name) state.activeSession = null;
+  renderSessions();
+  toast('Chat diarsipkan — lihat Pengaturan → Chat diarsipkan');
+}
+function restoreArchived(name) {
+  const a = loadArchived();
+  delete a[name];
+  saveArchived(a);
+  renderSessions();
+  if (state.page === 'settings') renderSettingsPage();
+}
+
 function renderSessions() {
   const q = (els.sessionSearch.value || '').toLowerCase();
-  const list = state.sessions.filter((s) => !q || (s.title || '').toLowerCase().includes(q) || s.name.includes(q));
+  const archived = loadArchived();
+  const list = state.sessions.filter((s) => !archived[s.name] && (!q || (s.title || '').toLowerCase().includes(q) || s.name.includes(q)));
   els.sessions.innerHTML = '';
   if (!list.length) {
     els.sessions.innerHTML = `<div class="sessions-empty">${q ? 'Tidak ada yang cocok' : 'Belum ada sesi'}</div>`;
@@ -1171,6 +1196,7 @@ function renderSessions() {
     };
     acts.appendChild(mk('✎', 'Ganti nama', () => renameSession(s)));
     acts.appendChild(mk('⤓', 'Ekspor Markdown', () => exportSession(s)));
+    acts.appendChild(mk('▤', 'Arsipkan chat', () => archiveSession(s)));
     acts.appendChild(mk('✕', 'Hapus sesi', () => deleteSession(s)));
     row.appendChild(acts);
     els.sessions.appendChild(row);
@@ -1548,7 +1574,7 @@ els.settings.addEventListener('keydown', (e) => {
   if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
   else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
 });
-$('#openSettings').onclick = () => { closeSidebarMobile(); openSettings(); };
+$('#openSettings').onclick = () => { closeSidebarMobile(); state.page === 'settings' ? closePage() : openPage('settings'); };
 $('#settingsClose').onclick = closeSettings;
 $('#settingsClose2').onclick = closeSettings;
 els.scrim.onclick = () => { closeProfile(); closeSettings(); closeSidebarMobile(); if (!els.rpanel.classList.contains('hidden')) closePanel(); };
@@ -1913,6 +1939,315 @@ $('#newChat').onclick = async () => {
   renderSessions();
 };
 
+
+/* ---------- halaman Pengaturan (gaya Step-Code) ---------- */
+const SETTINGS_SECTIONS = [
+  ['umum', 'Umum'], ['model', 'Model'], ['tampilan', 'Tampilan'], ['arsip', 'Chat diarsipkan'], ['migrasi', 'Migrasi data'],
+  ['plugin', 'Plugin'], ['konektor', 'Konektor'], ['skills', 'Skills'], ['subagent', 'Subagent'], ['server', 'Server'],
+  ['statistik', 'Statistik pemakaian'], ['paket', 'Paket & kuota'],
+];
+const PERM_OPTS = [['ask', 'Ask'], ['approve', 'Approve for Me'], ['full', 'Full Access']];
+
+function renderSettingsPage() {
+  const sec = state.settingsSection || 'umum';
+  els.pageTitle.textContent = 'Pengaturan';
+  els.pageSub.textContent = 'Umum · Model · Ekstensi · Statistik';
+  els.pageActions.innerHTML = '';
+  const refresh = document.createElement('button');
+  refresh.className = 'btn ghost sm'; refresh.textContent = 'Muat ulang';
+  refresh.onclick = () => renderSettingsPage();
+  els.pageActions.appendChild(refresh);
+
+  els.pageBody.innerHTML = '';
+  const tabs = document.createElement('div');
+  tabs.className = 'settings-tabs';
+  for (const [id, label] of SETTINGS_SECTIONS) {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = 'settings-tab' + (id === sec ? ' active' : '');
+    b.textContent = label;
+    b.onclick = () => { state.settingsSection = id; renderSettingsPage(); };
+    tabs.appendChild(b);
+  }
+  const panel = document.createElement('div');
+  panel.className = 'settings-panel';
+  els.pageBody.append(tabs, panel);
+
+  const h = (txt) => { const el = document.createElement('h3'); el.className = 'settings-h'; el.textContent = txt; panel.appendChild(el); };
+  const p = (txt) => { const el = document.createElement('p'); el.className = 'settings-note'; el.textContent = txt; panel.appendChild(el); };
+  const row = (cls) => { const el = document.createElement('div'); el.className = cls || 'settings-actions'; panel.appendChild(el); return el; };
+  const btn = (label, cls, fn) => { const b = document.createElement('button'); b.type = 'button'; b.className = 'btn ' + (cls || 'ghost'); b.textContent = label; b.onclick = fn; return b; };
+
+  if (sec === 'umum') {
+    const c = state.config || {};
+    const form = document.createElement('div');
+    form.className = 'settings-form';
+    const field = (label, el) => {
+      const w = document.createElement('label'); w.className = 'settings-field';
+      const sp = document.createElement('span'); sp.textContent = label;
+      w.append(sp, el); form.appendChild(w); return el;
+    };
+    const inp = (id, val, type, ph) => {
+      const i = document.createElement('input'); i.id = id; i.type = type || 'text'; i.value = val === undefined || val === null ? '' : String(val);
+      if (ph) i.placeholder = ph; return i;
+    };
+    const base = field('Base URL', inp('gsBase', c.base_url, 'text', 'https://api.cfrouter.com/v1'));
+    const key = field('API key (kosongkan bila tidak diganti)', inp('gsKey', '', 'password', c.has_key ? 'tersimpan ••••' : 'sk-…'));
+    const model = field('Model default', inp('gsModel', c.model, 'text', 'agnes-3.0-flash'));
+    const mt = field('Batas langkah per pesan (max_turns)', inp('gsMaxTurns', c.max_turns || 200, 'number'));
+    const cl = field('Batas konteks (token)', inp('gsContextLimit', c.context_limit || 100000, 'number'));
+
+    const permWrap = document.createElement('div');
+    permWrap.className = 'settings-field';
+    const pl = document.createElement('span'); pl.textContent = 'Mode izin (Shift+Tab di komposer)';
+    const opts = document.createElement('div'); opts.className = 'settings-perm';
+    const curPerm = permModeOf(c);
+    for (const [v, label] of PERM_OPTS) {
+      const lab = document.createElement('label'); lab.className = 'settings-radio';
+      const r = document.createElement('input'); r.type = 'radio'; r.name = 'gsPerm'; r.value = v;
+      r.checked = (curPerm === 'penuh' && v === 'full') || (curPerm === 'otomatis' && v === 'approve') || (curPerm === 'tanya' && v === 'ask');
+      const sp = document.createElement('span'); sp.textContent = label;
+      lab.append(r, sp); opts.appendChild(lab);
+    }
+    permWrap.append(pl, opts); form.appendChild(permWrap);
+
+    const planLab = document.createElement('label'); planLab.className = 'settings-radio';
+    const planCb = document.createElement('input'); planCb.type = 'checkbox'; planCb.id = 'gsPlan'; planCb.checked = !!state.planMode;
+    const planSp = document.createElement('span'); planSp.textContent = 'Mode rencana (agent hanya membaca dan menyusun rencana)';
+    planLab.append(planCb, planSp); form.appendChild(planLab);
+    panel.appendChild(form);
+
+    const actions = row();
+    actions.appendChild(btn('Simpan', '', async () => {
+      const chosen = (panel.querySelector('input[name=gsPerm]:checked') || {}).value || 'ask';
+      const patch = {
+        base_url: base.value.trim(),
+        model: model.value.trim(),
+        full_access: chosen === 'full',
+        auto_approve: chosen !== 'ask',
+      };
+      if (key.value.trim()) patch.api_key = key.value.trim();
+      const mtv = parseInt(mt.value, 10);
+      if (Number.isFinite(mtv) && mtv >= 1 && mtv <= 1000) patch.max_turns = mtv;
+      const clv = parseInt(cl.value, 10);
+      if (Number.isFinite(clv) && clv >= 1000 && clv <= 10000000) patch.context_limit = clv;
+      if (!(await saveConfig(patch))) return toast('Gagal menyimpan pengaturan');
+      try {
+        await fetch('/api/plan-mode', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ enabled: !!planCb.checked }) });
+      } catch (_) {}
+      await loadConfig();
+      toast('Pengaturan tersimpan');
+      renderSettingsPage();
+    }));
+    panel.appendChild(actions);
+    return;
+  }
+
+  if (sec === 'model') {
+    h('Model');
+    p('Model default: ' + ((state.config && state.config.model) || '-'));
+    if (!state.models.length) {
+      p('Memuat daftar model…');
+      loadModels(true).then(() => { if (state.page === 'settings' && (state.settingsSection || 'umum') === 'model') renderSettingsPage(); }).catch(() => {});
+      return;
+    }
+    const wrap = document.createElement('div'); wrap.className = 'settings-list';
+    for (const id of state.models) {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'settings-item' + (id === (state.config && state.config.model) ? ' active' : '');
+      b.textContent = id;
+      b.onclick = async () => {
+        if (!(await saveConfig({ model: id }))) return toast('Gagal mengganti model');
+        toast('Model → ' + id);
+        renderSettingsPage();
+      };
+      wrap.appendChild(b);
+    }
+    panel.appendChild(wrap);
+    return;
+  }
+
+  if (sec === 'tampilan') {
+    h('Tampilan');
+    const f = document.createElement('div'); f.className = 'settings-form';
+    const w = document.createElement('label'); w.className = 'settings-field';
+    const sp = document.createElement('span'); sp.textContent = 'Tema';
+    const sel = document.createElement('select');
+    for (const [v, label] of [['system', 'Ikut sistem'], ['light', 'Terang'], ['dark', 'Gelap']]) {
+      const o = document.createElement('option'); o.value = v; o.textContent = label; sel.appendChild(o);
+    }
+    try { sel.value = localStorage.getItem(THEME_KEY) || 'system'; } catch (_) { sel.value = 'system'; }
+    sel.onchange = () => { try { localStorage.setItem(THEME_KEY, sel.value); } catch (_) {} applyTheme(sel.value); toast('Tema: ' + sel.options[sel.selectedIndex].text); };
+    w.append(sp, sel); f.appendChild(w);
+    panel.appendChild(f);
+    return;
+  }
+
+  if (sec === 'arsip') {
+    h('Chat diarsipkan');
+    const arch = loadArchived();
+    const entries = Object.entries(arch);
+    if (!entries.length) { p('Belum ada chat diarsipkan. Pakai tombol ▤ pada daftar sesi untuk mengarsipkan.'); return; }
+    const wrap = document.createElement('div'); wrap.className = 'settings-list';
+    for (const [name, meta] of entries) {
+      const r = document.createElement('div'); r.className = 'settings-row';
+      const t = document.createElement('span'); t.className = 'settings-row-title'; t.textContent = (meta && meta.title) || name;
+      const a = document.createElement('span'); a.className = 'settings-row-sub'; a.textContent = (meta && meta.at ? new Date(meta.at).toLocaleString() : '');
+      const btns = document.createElement('div'); btns.className = 'settings-row-actions';
+      btns.appendChild(btn('Pulihkan', 'ghost sm', () => restoreArchived(name)));
+      btns.appendChild(btn('Hapus', 'ghost sm', async () => {
+        const s = state.sessions.find((x) => x.name === name) || { name };
+        deleteSession(s);
+      }));
+      r.append(t, a, btns);
+      wrap.appendChild(r);
+    }
+    panel.appendChild(wrap);
+    return;
+  }
+
+  if (sec === 'migrasi') {
+    h('Migrasi data');
+    p('Ekspor/impor pengaturan cfcode (tanpa API key), prompt tersimpan, dan daftar chat diarsipkan dalam satu file JSON.');
+    const actions = row();
+    const file = document.createElement('input');
+    file.type = 'file'; file.accept = '.json,application/json'; file.className = 'hidden';
+    file.onchange = async () => {
+      const f = file.files && file.files[0];
+      if (!f) return;
+      try {
+        const j = JSON.parse(await f.text());
+        const cfg = (j && j.config) || {};
+        const patch = {};
+        for (const k of ['base_url', 'model', 'max_turns', 'context_limit', 'auto_approve', 'full_access']) {
+          if (cfg[k] !== undefined) patch[k] = cfg[k];
+        }
+        if (Object.keys(patch).length && !(await saveConfig(patch))) throw new Error('gagal menyimpan konfigurasi');
+        if (j && j.prompts && typeof j.prompts === 'object') savePrompts(j.prompts);
+        if (j && j.archived && typeof j.archived === 'object') saveArchived(j.archived);
+        renderSessions();
+        toast('Data diimpor');
+        renderSettingsPage();
+      } catch (e) { toast('Gagal impor: ' + (e.message || e)); }
+    };
+    actions.appendChild(btn('Ekspor pengaturan', 'ghost', () => {
+      const c = state.config || {};
+      const data = {
+        version: 1, exported_at: new Date().toISOString(),
+        config: { base_url: c.base_url || '', model: c.model || '', max_turns: c.max_turns, context_limit: c.context_limit, auto_approve: !!c.auto_approve, full_access: !!c.full_access },
+        prompts: loadPrompts(), archived: loadArchived(),
+      };
+      const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(blob); a.download = 'cfcode-settings.json';
+      document.body.appendChild(a); a.click(); a.remove();
+      setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+      toast('Pengaturan diekspor');
+    }));
+    actions.appendChild(btn('Impor pengaturan', 'ghost', () => file.click()));
+    actions.appendChild(file);
+    return;
+  }
+
+  if (sec === 'plugin' || sec === 'konektor') {
+    h(sec === 'plugin' ? 'Plugin' : 'Konektor');
+    p(sec === 'plugin' ? 'Kelola plugin: aktif/nonaktif, tambah, atau buat plugin baru.' : 'Hubungkan bot Telegram, bot Discord, dan MCP server.');
+    const actions = row();
+    actions.appendChild(btn('Buka manajemen ' + (sec === 'plugin' ? 'plugin' : 'konektor'), 'ghost', () => openPage(sec)));
+    return;
+  }
+
+  if (sec === 'skills') {
+    h('Skills');
+    p('Skills berasal dari plugin aktif (folder .md di dalam plugin). Aktifkan/nonaktifkan lewat halaman Plugin.');
+    const wrap = document.createElement('div'); wrap.className = 'settings-list';
+    p('Memuat plugin…');
+    fetch('/api/plugins').then((r) => r.json()).then((j) => {
+      if (state.page !== 'settings' || (state.settingsSection || 'umum') !== 'skills') return;
+      wrap.innerHTML = '';
+      const list = (j.plugins || []).filter((x) => x.skills > 0);
+      if (!list.length) { const n = document.createElement('p'); n.className = 'settings-note'; n.textContent = 'Belum ada plugin dengan skill.'; wrap.appendChild(n); }
+      for (const pl of list) {
+        const r = document.createElement('div'); r.className = 'settings-row';
+        const t = document.createElement('span'); t.className = 'settings-row-title'; t.textContent = pl.name;
+        const sub = document.createElement('span'); sub.className = 'settings-row-sub'; sub.textContent = pl.skills + ' skill · ' + (pl.enabled ? 'aktif' : 'nonaktif');
+        r.append(t, sub); wrap.appendChild(r);
+      }
+    }).catch(() => {});
+    const actions = row();
+    actions.appendChild(btn('Buka Plugin', 'ghost', () => openPage('plugins')));
+    panel.appendChild(wrap);
+    return;
+  }
+
+  if (sec === 'subagent') {
+    h('Subagent');
+    p('Subagent = agent khusus yang bisa dipanggil untuk tugas terpisah. Saat ini cfcode menjalankan satu agent utama; backend eksternal (Pi) bisa diaktifkan dari menu + di komposer.');
+    const actions = row();
+    actions.appendChild(btn('Buka Plugin', 'ghost', () => openPage('plugins')));
+    return;
+  }
+
+  if (sec === 'server') {
+    h('Server (MCP)');
+    p('Server MCP yang terdaftar lewat Konektor. Tool dari server muncul sebagai mcp_<server>_<tool> dan selalu butuh persetujuan.');
+    const wrap = document.createElement('div'); wrap.className = 'settings-list';
+    fetch('/api/connectors').then((r) => r.json()).then((j) => {
+      if (state.page !== 'settings' || (state.settingsSection || 'umum') !== 'server') return;
+      wrap.innerHTML = '';
+      const list = (j.mcp && j.mcp.servers) || [];
+      if (!list.length) { const n = document.createElement('p'); n.className = 'settings-note'; n.textContent = 'Belum ada server MCP terdaftar.'; wrap.appendChild(n); }
+      for (const sv of list) {
+        const r = document.createElement('div'); r.className = 'settings-row';
+        const t = document.createElement('span'); t.className = 'settings-row-title'; t.textContent = sv.name || '(tanpa nama)';
+        const sub = document.createElement('span'); sub.className = 'settings-row-sub'; sub.textContent = (sv.command || '') + ' ' + ((sv.args || []).join(' ') || '');
+        r.append(t, sub); wrap.appendChild(r);
+      }
+    }).catch(() => {});
+    const actions = row();
+    actions.appendChild(btn('Buka Konektor', 'ghost', () => openPage('connectors')));
+    panel.appendChild(wrap);
+    return;
+  }
+
+  if (sec === 'statistik') {
+    h('Statistik pemakaian');
+    const box = document.createElement('div'); box.className = 'settings-stats';
+    box.textContent = 'Memuat statistik…';
+    panel.appendChild(box);
+    fetch('/api/usage?fresh=1').then((r) => r.json()).then((u) => {
+      if (state.page !== 'settings' || (state.settingsSection || 'umum') !== 'statistik') return;
+      box.innerHTML = '';
+      const add = (label, val) => {
+        const r = document.createElement('div'); r.className = 'settings-stat';
+        const b = document.createElement('b'); b.textContent = val;
+        const sp = document.createElement('span'); sp.textContent = label;
+        r.append(b, sp); box.appendChild(r);
+      };
+      if (!u || u.reason) { box.textContent = (u && u.reason) || 'Statistik tidak tersedia'; return; }
+      add('Permintaan hari ini', String((u.today && u.today.requests) || 0));
+      add('Token hari ini', fmtTokens((u.today && u.today.tokens) || 0));
+      add('Biaya hari ini', u.today && u.today.cost !== undefined ? fmtUsd(u.today.cost) : '-');
+      add('Permintaan 7 hari', String((u.last_7d && u.last_7d.requests) || 0));
+      add('Token 7 hari', fmtTokens((u.last_7d && u.last_7d.tokens) || 0));
+      add('Total permintaan', String(u.requests || 0));
+      add('Total token', fmtTokens(u.tokens_total || 0));
+      const models = Array.isArray(u.models) ? u.models.slice(0, 5) : [];
+      for (const m of models) add('Model ' + (m.model || '-'), fmtInt(m.requests) + ' req · ' + fmtTokens(m.tokens_total || 0));
+    }).catch(() => { box.textContent = 'Gagal memuat statistik pemakaian'; });
+    return;
+  }
+
+  if (sec === 'paket') {
+    h('Paket & kuota');
+    p('Kuota dan paket akun CFrouter Anda tampil di modal Profil (tombol Profil di sidebar).');
+    const actions = row();
+    actions.appendChild(btn('Buka Profil & kuota', 'ghost', () => { const b = document.querySelector('#profileBtn'); if (b) b.click(); }));
+    return;
+  }
+}
+
 /* ---------- right panel: files & output ---------- */
 function openPanel(tab) {
   els.rpanel.classList.remove('hidden');
@@ -2194,6 +2529,7 @@ function renderPage() {
   if (state.page === 'plugins') renderPluginsPage();
   else if (state.page === 'automations') renderAutomationsPage();
   else if (state.page === 'connectors') renderConnectorsPage();
+  else if (state.page === 'settings') renderSettingsPage();
 }
 
 function pluginRow(p) {

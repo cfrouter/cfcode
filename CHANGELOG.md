@@ -4,6 +4,15 @@ Format mengikuti [Keep a Changelog](https://keepachangelog.com/id/1.1.0/).
 
 ## [v0.2.3] — 2026-12-28
 
+### Pengaturan gaya Step-Code
+- Halaman **Pengaturan** baru dengan tab: Umum, Model, Tampilan, Chat diarsipkan, Migrasi data, Plugin, Konektor, Skills, Subagent, Server, Statistik pemakaian, Paket & kuota.
+- Label mode izin mengikuti Step-Code: **Ask / Approve for Me / Full Access** (Shift+Tab atau pill di dock).
+- **Chat diarsipkan**: tombol ▤ di daftar sesi; daftar arsip di Pengaturan dengan Pulihkan/Hapus.
+- **Migrasi data**: ekspor/impor pengaturan (tanpa API key), prompt tersimpan, dan daftar arsip dalam satu file JSON.
+- Statistik pemakaian memakai `/api/usage` (hari ini, 7 hari, total, top model); Paket & kuota membuka modal Profil.
+- Server menampilkan daftar MCP dari Konektor; Skills menampilkan plugin yang punya skill.
+
+
 ### Ditambahkan (dipengaruhi Step-Code)
 - `!perintah` di komposer: menjalankan shell langsung (`POST /api/shell`) dan melampirkan output-nya ke pesan berikutnya.
 - `@file` mention dengan saran otomatis (`GET /api/files/index`) — maks 3 file, 12 KB per file, isi file diekspansi ke prompt.

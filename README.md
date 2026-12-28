@@ -121,6 +121,8 @@ Perintah REPL: `/help`, `/new`, `/model [id]`, `/models [filter]`, `/approve [on
 
 Perintah Web UI (ketik di komposer): `/help`, `/new`, `/compact` (ringkas riwayat sekarang), `/context`, `/export` (unduh sesi `.md`), `/model <id>`, `/prompt` (daftar prompt tersimpan), `/prompt <nama>` (muat ke input), `/simpan <nama> <isi>` (simpan prompt di perangkat), plus perintah dari plugin.
 
+**Pengaturan** (gaya Step-Code): tombol gear di sidebar membuka halaman Pengaturan bertab Umum · Model · Tampilan · Chat diarsipkan · Migrasi data · Plugin · Konektor · Skills · Subagent · Server · Statistik pemakaian · Paket & kuota. Mode izin memakai nama **Ask / Approve for Me / Full Access**. Chat bisa diarsipkan (tombol ▤) dan dipulihkan; pengaturan bisa diekspor/impor sebagai JSON.
+
 **Shortcut ala Step-Code**: `!perintah` menjalankan shell dan melampirkan output ke pesan berikutnya; `@nama-file` mereferensikan file proyek (saran otomatis, maks 3 file); `/goal <objektif>` membiarkan agent bekerja otomatis sampai menulis `GOAL SELESAI`; `/init` menulis `AGENTS.md`; `/status` merangkum sesi; **Shift+Tab** memutar mode izin Tanya → Otomatis → Penuh.
 
 **Mode rencana**: tombol `Rencana` di dock komposer (atau `POST /api/plan-mode`) membuat agent hanya membaca dan menyusun rencana — tool yang mengubah file/menjalankan perintah diblokir di approver selama mode aktif.
