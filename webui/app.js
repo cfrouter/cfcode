@@ -1940,18 +1940,24 @@ $('#newChat').onclick = async () => {
 };
 
 
-/* ---------- halaman Pengaturan (gaya Step-Code) ---------- */
+/* ---------- halaman Pengaturan (tata letak Step-Code) ---------- */
 const SETTINGS_SECTIONS = [
-  ['umum', 'Umum'], ['model', 'Model'], ['tampilan', 'Tampilan'], ['arsip', 'Chat diarsipkan'], ['migrasi', 'Migrasi data'],
-  ['plugin', 'Plugin'], ['konektor', 'Konektor'], ['skills', 'Skills'], ['subagent', 'Subagent'], ['server', 'Server'],
-  ['statistik', 'Statistik pemakaian'], ['paket', 'Paket & kuota'],
+  ['umum', 'General'], ['model', 'Models'], ['tampilan', 'Appearance'], ['arsip', 'Archived chats'], ['migrasi', 'Data migration'],
+  ['plugin', 'Plugins'], ['konektor', 'Connectors'], ['skills', 'Skills'], ['subagent', 'Subagents'], ['server', 'Servers'],
+  ['statistik', 'Usage statistics'], ['paket', 'Paket & kuota'],
 ];
-const PERM_OPTS = [['ask', 'Ask'], ['approve', 'Approve for Me'], ['full', 'Full Access']];
+const SETTINGS_GROUPS = [
+  ['', ['umum', 'model', 'tampilan', 'arsip', 'migrasi']],
+  ['Extension management', ['plugin', 'konektor', 'skills', 'subagent', 'server']],
+  ['Statistics', ['statistik', 'paket']],
+];
+const PERM_OPTS = [['ask', 'Ask', 'Konfirmasi tiap aksi yang mengubah'], ['approve', 'Approve for Me', 'Tool non-dasar disetujui otomatis'], ['full', 'Full Access', 'Akses penuh + semua tool otomatis']];
+const SETTINGS_LABEL = Object.fromEntries(SETTINGS_SECTIONS);
 
 function renderSettingsPage() {
   const sec = state.settingsSection || 'umum';
-  els.pageTitle.textContent = 'Pengaturan';
-  els.pageSub.textContent = 'Umum · Model · Ekstensi · Statistik';
+  els.pageTitle.textContent = 'Settings';
+  els.pageSub.textContent = 'General · Extension management · Statistics';
   els.pageActions.innerHTML = '';
   const refresh = document.createElement('button');
   refresh.className = 'btn ghost sm'; refresh.textContent = 'Muat ulang';
@@ -1959,19 +1965,31 @@ function renderSettingsPage() {
   els.pageActions.appendChild(refresh);
 
   els.pageBody.innerHTML = '';
-  const tabs = document.createElement('div');
-  tabs.className = 'settings-tabs';
-  for (const [id, label] of SETTINGS_SECTIONS) {
-    const b = document.createElement('button');
-    b.type = 'button';
-    b.className = 'settings-tab' + (id === sec ? ' active' : '');
-    b.textContent = label;
-    b.onclick = () => { state.settingsSection = id; renderSettingsPage(); };
-    tabs.appendChild(b);
+  const shell = document.createElement('div');
+  shell.className = 'settings-shell';
+  const nav = document.createElement('nav');
+  nav.className = 'settings-nav';
+  nav.setAttribute('aria-label', 'Bagian pengaturan');
+  for (const [gname, ids] of SETTINGS_GROUPS) {
+    if (gname) {
+      const gh = document.createElement('div');
+      gh.className = 'settings-nav-head';
+      gh.textContent = gname;
+      nav.appendChild(gh);
+    }
+    for (const id of ids) {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'settings-nav-btn' + (id === sec ? ' active' : '');
+      b.textContent = SETTINGS_LABEL[id] || id;
+      b.onclick = () => { state.settingsSection = id; renderSettingsPage(); };
+      nav.appendChild(b);
+    }
   }
-  const panel = document.createElement('div');
+  const panel = document.createElement('section');
   panel.className = 'settings-panel';
-  els.pageBody.append(tabs, panel);
+  shell.append(nav, panel);
+  els.pageBody.appendChild(shell);
 
   const h = (txt) => { const el = document.createElement('h3'); el.className = 'settings-h'; el.textContent = txt; panel.appendChild(el); };
   const p = (txt) => { const el = document.createElement('p'); el.className = 'settings-note'; el.textContent = txt; panel.appendChild(el); };
@@ -1991,8 +2009,9 @@ function renderSettingsPage() {
       const i = document.createElement('input'); i.id = id; i.type = type || 'text'; i.value = val === undefined || val === null ? '' : String(val);
       if (ph) i.placeholder = ph; return i;
     };
+    h('General');
+    const key = field('API key CFrouter (kosongkan bila tidak diganti)', inp('gsKey', '', 'password', c.has_key ? 'tersimpan ••••' : 'sk-…'));
     const base = field('Base URL', inp('gsBase', c.base_url, 'text', 'https://api.cfrouter.com/v1'));
-    const key = field('API key (kosongkan bila tidak diganti)', inp('gsKey', '', 'password', c.has_key ? 'tersimpan ••••' : 'sk-…'));
     const model = field('Model default', inp('gsModel', c.model, 'text', 'agnes-3.0-flash'));
     const mt = field('Batas langkah per pesan (max_turns)', inp('gsMaxTurns', c.max_turns || 200, 'number'));
     const cl = field('Batas konteks (token)', inp('gsContextLimit', c.context_limit || 100000, 'number'));
@@ -2044,7 +2063,7 @@ function renderSettingsPage() {
   }
 
   if (sec === 'model') {
-    h('Model');
+    h('Models');
     p('Model default: ' + ((state.config && state.config.model) || '-'));
     if (!state.models.length) {
       p('Memuat daftar model…');
@@ -2069,7 +2088,7 @@ function renderSettingsPage() {
   }
 
   if (sec === 'tampilan') {
-    h('Tampilan');
+    h('Appearance');
     const f = document.createElement('div'); f.className = 'settings-form';
     const w = document.createElement('label'); w.className = 'settings-field';
     const sp = document.createElement('span'); sp.textContent = 'Tema';
@@ -2085,7 +2104,7 @@ function renderSettingsPage() {
   }
 
   if (sec === 'arsip') {
-    h('Chat diarsipkan');
+    h('Archived chats');
     const arch = loadArchived();
     const entries = Object.entries(arch);
     if (!entries.length) { p('Belum ada chat diarsipkan. Pakai tombol ▤ pada daftar sesi untuk mengarsipkan.'); return; }
@@ -2108,7 +2127,7 @@ function renderSettingsPage() {
   }
 
   if (sec === 'migrasi') {
-    h('Migrasi data');
+    h('Data migration');
     p('Ekspor/impor pengaturan cfcode (tanpa API key), prompt tersimpan, dan daftar chat diarsipkan dalam satu file JSON.');
     const actions = row();
     const file = document.createElement('input');
@@ -2151,18 +2170,17 @@ function renderSettingsPage() {
   }
 
   if (sec === 'plugin' || sec === 'konektor') {
-    h(sec === 'plugin' ? 'Plugin' : 'Konektor');
+    h(SETTINGS_LABEL[sec]);
     p(sec === 'plugin' ? 'Kelola plugin: aktif/nonaktif, tambah, atau buat plugin baru.' : 'Hubungkan bot Telegram, bot Discord, dan MCP server.');
     const actions = row();
-    actions.appendChild(btn('Buka manajemen ' + (sec === 'plugin' ? 'plugin' : 'konektor'), 'ghost', () => openPage(sec)));
+    actions.appendChild(btn('Buka halaman ' + SETTINGS_LABEL[sec], 'ghost', () => openPage(sec)));
     return;
   }
 
   if (sec === 'skills') {
     h('Skills');
-    p('Skills berasal dari plugin aktif (folder .md di dalam plugin). Aktifkan/nonaktifkan lewat halaman Plugin.');
+    p('Skills berasal dari plugin aktif (folder .md di dalam plugin). Aktifkan/nonaktifkan lewat halaman Plugins.');
     const wrap = document.createElement('div'); wrap.className = 'settings-list';
-    p('Memuat plugin…');
     fetch('/api/plugins').then((r) => r.json()).then((j) => {
       if (state.page !== 'settings' || (state.settingsSection || 'umum') !== 'skills') return;
       wrap.innerHTML = '';
@@ -2175,23 +2193,23 @@ function renderSettingsPage() {
         r.append(t, sub); wrap.appendChild(r);
       }
     }).catch(() => {});
-    const actions = row();
-    actions.appendChild(btn('Buka Plugin', 'ghost', () => openPage('plugins')));
     panel.appendChild(wrap);
+    const actions = row();
+    actions.appendChild(btn('Buka halaman Plugins', 'ghost', () => openPage('plugins')));
     return;
   }
 
   if (sec === 'subagent') {
-    h('Subagent');
+    h('Subagents');
     p('Subagent = agent khusus yang bisa dipanggil untuk tugas terpisah. Saat ini cfcode menjalankan satu agent utama; backend eksternal (Pi) bisa diaktifkan dari menu + di komposer.');
     const actions = row();
-    actions.appendChild(btn('Buka Plugin', 'ghost', () => openPage('plugins')));
+    actions.appendChild(btn('Buka halaman Plugins', 'ghost', () => openPage('plugins')));
     return;
   }
 
   if (sec === 'server') {
-    h('Server (MCP)');
-    p('Server MCP yang terdaftar lewat Konektor. Tool dari server muncul sebagai mcp_<server>_<tool> dan selalu butuh persetujuan.');
+    h('Servers');
+    p('Server MCP yang terdaftar lewat Connectors. Tool dari server muncul sebagai mcp_<server>_<tool> dan selalu butuh persetujuan.');
     const wrap = document.createElement('div'); wrap.className = 'settings-list';
     fetch('/api/connectors').then((r) => r.json()).then((j) => {
       if (state.page !== 'settings' || (state.settingsSection || 'umum') !== 'server') return;
@@ -2205,14 +2223,14 @@ function renderSettingsPage() {
         r.append(t, sub); wrap.appendChild(r);
       }
     }).catch(() => {});
-    const actions = row();
-    actions.appendChild(btn('Buka Konektor', 'ghost', () => openPage('connectors')));
     panel.appendChild(wrap);
+    const actions = row();
+    actions.appendChild(btn('Buka halaman Connectors', 'ghost', () => openPage('connectors')));
     return;
   }
 
   if (sec === 'statistik') {
-    h('Statistik pemakaian');
+    h('Usage statistics');
     const box = document.createElement('div'); box.className = 'settings-stats';
     box.textContent = 'Memuat statistik…';
     panel.appendChild(box);
