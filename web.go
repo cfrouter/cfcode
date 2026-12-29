@@ -16,6 +16,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"sync"
@@ -75,6 +76,11 @@ type webServer struct {
 	// di request berikutnya, bukan menunggu restart.
 	cfgFileSig string
 	cfgFileAt  time.Time
+	// Cache daftar file untuk autocomplete "@" (hindari walk ulang tiap ketikan).
+	fileIdxMu    sync.Mutex
+	fileIdxRoot  string
+	fileIdxAt    time.Time
+	fileIdxFiles []string
 	// connectorsActive: bridge Telegram/Discord boleh jalan di proses ini.
 	// Di desktop hanya satu jendela pemilik; bisa dipindah runtime lewat
 	// POST /api/connectors/active tanpa restart server.
@@ -557,6 +563,7 @@ func (s *webServer) handleShell(w http.ResponseWriter, r *http.Request) {
 	}
 	var body struct {
 		Command string `json:"command"`
+		Confirm bool   `json:"confirm"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&body); err != nil {
 		writeJSON(w, 400, map[string]any{"error": "body JSON tidak valid"})
@@ -567,12 +574,72 @@ func (s *webServer) handleShell(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 400, map[string]any{"error": "command kosong"})
 		return
 	}
+	if !body.Confirm && dangerousShellCommand(cmd) {
+		writeJSON(w, 400, map[string]any{"error": "perintah berisiko butuh konfirmasi", "need_confirm": true})
+		return
+	}
 	out := toolRunCommandCtx(r.Context(), map[string]any{"command": cmd, "timeout_s": 60})
 	const maxShow = 128 << 10
 	if len(out) > maxShow {
 		out = out[:maxShow] + "\n… (output dipotong)"
 	}
 	writeJSON(w, 200, map[string]any{"ok": !strings.HasPrefix(out, "error:"), "command": cmd, "output": out})
+}
+
+// dangerousShellCommand: pola perintah yang berpotensi merusak — /api/shell
+// wajib menyertakan confirm=true sebelum menjalankannya.
+var dangerousShellRe = regexp.MustCompile(`(?i)(\brm\s+-[a-z]*[rf]|\bsudo\b|\bdd\s+if=|\bmkfs|\bchmod\s+-R\s+777|\bchown\s+-R|:\(\)\s*\{|\bkill\s+-9|\bshutdown\b|\breboot\b|\bformat\b|\bdel\s+/[sq])`)
+
+func dangerousShellCommand(cmd string) bool {
+	return dangerousShellRe.MatchString(cmd)
+}
+
+// handlePermissionMode: set mode izin Ask / Approve for Me / Full Access dalam
+// satu panggilan, sekaligus mencabut approve_always (Selalu izinkan) sesi.
+func (s *webServer) handlePermissionMode(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, 405, map[string]any{"error": "metode tidak didukung — gunakan POST"})
+		return
+	}
+	var body struct {
+		Mode string `json:"mode"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<16)).Decode(&body); err != nil {
+		writeJSON(w, 400, map[string]any{"error": "body JSON tidak valid"})
+		return
+	}
+	mode := strings.ToLower(strings.TrimSpace(body.Mode))
+	var autoApprove, fullAccess bool
+	switch mode {
+	case "ask":
+		autoApprove, fullAccess = false, false
+	case "approve":
+		autoApprove, fullAccess = true, false
+	case "full":
+		autoApprove, fullAccess = true, true
+	default:
+		writeJSON(w, 400, map[string]any{"error": "mode harus ask|approve|full"})
+		return
+	}
+	configMu.Lock()
+	defer configMu.Unlock()
+	s.mu.Lock()
+	cfg := s.cfg
+	s.mu.Unlock()
+	cfg.AutoApprove = autoApprove
+	cfg.FullAccess = fullAccess
+	fileCfg, err := loadFileConfig()
+	if err != nil {
+		writeJSON(w, 500, map[string]any{"error": "gagal membaca konfigurasi: " + err.Error()})
+		return
+	}
+	fileCfg.AutoApprove = autoApprove
+	fileCfg.FullAccess = fullAccess
+	if err := s.commitConfig(cfg, fileCfg, mode == "ask", saveConfig); err != nil {
+		writeJSON(w, 500, map[string]any{"error": "gagal menyimpan konfigurasi: " + err.Error()})
+		return
+	}
+	writeJSON(w, 200, map[string]any{"ok": true, "mode": mode, "auto_approve": autoApprove, "full_access": fullAccess})
 }
 
 // handleFileIndex mendaftar file workspace untuk autocomplete "@" di komposer.
@@ -583,7 +650,15 @@ func (s *webServer) handleFileIndex(w http.ResponseWriter, r *http.Request) {
 	}
 	q := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("q")))
 	root := workspaceRoot()
-	var out []string
+	now := time.Now()
+	s.fileIdxMu.Lock()
+	if s.fileIdxRoot == root && now.Sub(s.fileIdxAt) < 5*time.Second && len(s.fileIdxFiles) > 0 {
+		cached := append([]string(nil), s.fileIdxFiles...)
+		s.fileIdxMu.Unlock()
+		writeJSON(w, 200, map[string]any{"files": filterFileIndex(cached, q)})
+		return
+	}
+	var all []string
 	seen := 0
 	_ = filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
 		if err != nil || d == nil {
@@ -604,12 +679,25 @@ func (s *webServer) handleFileIndex(w http.ResponseWriter, r *http.Request) {
 		if rerr != nil {
 			return nil
 		}
-		rel = filepath.ToSlash(rel)
+		all = append(all, filepath.ToSlash(rel))
+		return nil
+	})
+	s.fileIdxRoot = root
+	s.fileIdxAt = now
+	s.fileIdxFiles = all
+	s.fileIdxMu.Unlock()
+	writeJSON(w, 200, map[string]any{"files": filterFileIndex(all, q)})
+}
+
+// filterFileIndex memfilter path hasil cache berdasarkan kata kunci (maks 30,
+// path pendek dulu / cocok nama file diutamakan).
+func filterFileIndex(all []string, q string) []string {
+	var out []string
+	for _, rel := range all {
 		if q == "" || strings.Contains(strings.ToLower(rel), q) {
 			out = append(out, rel)
 		}
-		return nil
-	})
+	}
 	sort.Slice(out, func(i, j int) bool {
 		if len(out[i]) != len(out[j]) {
 			return len(out[i]) < len(out[j])
@@ -622,7 +710,7 @@ func (s *webServer) handleFileIndex(w http.ResponseWriter, r *http.Request) {
 	if out == nil {
 		out = []string{}
 	}
-	writeJSON(w, 200, map[string]any{"files": out})
+	return out
 }
 
 func (s *webServer) handleApprove(w http.ResponseWriter, r *http.Request) {
@@ -1935,6 +2023,7 @@ func serveWeb(cfg Config, addr string) error {
 	mux.HandleFunc("/api/connectors/active", s.handleConnectorsActive)
 	mux.HandleFunc("/api/plan-mode", s.handlePlanMode)
 	mux.HandleFunc("/api/shell", s.handleShell)
+	mux.HandleFunc("/api/permission-mode", s.handlePermissionMode)
 	mux.HandleFunc("/api/files/index", s.handleFileIndex)
 	mux.HandleFunc("/api/sessions/delete", s.handleSessionDelete)
 	mux.HandleFunc("/api/sessions/rename", s.handleSessionRename)

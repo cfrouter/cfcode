@@ -25,7 +25,7 @@ const els = {
 
 const state = {
   config: {}, models: [], sessions: [], busy: false, current: null, keyToastShown: false, planMode: false,
-  goal: null, goalTimer: null, goalTimer2: null, pendingShell: null, mention: { items: [], index: 0, start: -1 },
+  goal: null, goalTimer: null, goalTimer2: null, pendingShell: null, msgQueue: [], mention: { items: [], index: 0, start: -1 },
   authToastShown: false,
   aborting: false,
   activeSession: null, rpPath: '', rpTab: 'files', sbCollapsed: false, wsCollapsed: false,
@@ -484,6 +484,7 @@ async function handleSlashCommand(raw) {
       return true;
     }
     case 'init': {
+      if (state.busy) { toast('Masih ada permintaan berjalan — tunggu selesai'); return true; }
       send('Analisis proyek di workspace ini (baca README, manifest dependensi, dan beberapa file kunci). Lalu tulis file AGENTS.md di root workspace berisi panduan singkat untuk agent berikutnya: ringkasan proyek, cara build & test, konvensi kode, dan hal yang harus dihindari. Gunakan write_file untuk menulis AGENTS.md.');
       return true;
     }
@@ -503,6 +504,7 @@ async function handleSlashCommand(raw) {
     }
     case 'goal': {
       if (!arg || /^(off|stop|batal|selesai)$/i.test(arg)) { stopGoal(); return true; }
+      if (state.busy) { toast('Masih ada permintaan berjalan — tunggu selesai sebelum memulai goal'); return true; }
       addSlashNote('Goal: ' + arg);
       startGoal(arg);
       send('[GOAL] ' + arg + '\n\nKerjakan goal ini sampai tuntas langkah demi langkah. Jika goal sudah selesai, tulis GOAL SELESAI di akhir jawaban.');
@@ -524,8 +526,18 @@ async function handleSlashCommand(raw) {
 /* ---------- Step-Code style: !cmd, @file, /goal, mode izin ---------- */
 function permModeOf(cfg) {
   if (cfg && cfg.full_access) return 'penuh';
-  if (cfg && cfg.auto_approve) return 'otomatis';
+  if (cfg && (cfg.auto_approve || cfg.approve_always)) return 'otomatis';
   return 'tanya';
+}
+async function setPermissionMode(mode) {
+  try {
+    const r = await fetch('/api/permission-mode', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ mode }) });
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(j.error || ('HTTP ' + r.status));
+    await loadConfig();
+    renderPermPill();
+    return true;
+  } catch (e) { toast('Gagal mengubah mode izin: ' + (e.message || e)); return false; }
 }
 function renderPermPill() {
   if (!els.modePill) return;
@@ -535,13 +547,9 @@ function renderPermPill() {
 }
 async function cyclePermMode() {
   const cur = permModeOf(state.config);
-  const next = cur === 'tanya' ? 'otomatis' : cur === 'otomatis' ? 'penuh' : 'tanya';
-  const patch = next === 'penuh' ? { auto_approve: true, full_access: true }
-    : next === 'otomatis' ? { auto_approve: true, full_access: false }
-      : { auto_approve: false, full_access: false };
-  const ok = await saveConfig(patch);
-  renderPermPill();
-  if (ok) toast('Mode izin: ' + (next === 'penuh' ? 'Full Access (akses penuh + auto-approve)' : next === 'otomatis' ? 'Approve for Me (auto-approve)' : 'Ask (konfirmasi tiap aksi)'));
+  const nextMode = cur === 'tanya' ? 'approve' : cur === 'otomatis' ? 'full' : 'ask';
+  if (!(await setPermissionMode(nextMode))) return;
+  toast('Mode izin: ' + (nextMode === 'full' ? 'Full Access (akses penuh + auto-approve)' : nextMode === 'approve' ? 'Approve for Me (auto-approve)' : 'Ask (konfirmasi tiap aksi)'));
 }
 
 async function runShellShortcut(raw) {
@@ -553,8 +561,13 @@ async function runShellShortcut(raw) {
   let out = '';
   let ok = false;
   try {
-    const r = await fetch('/api/shell', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ command: cmd }) });
-    const j = await r.json().catch(() => ({}));
+    let r = await fetch('/api/shell', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ command: cmd }) });
+    let j = await r.json().catch(() => ({}));
+    if (!r.ok && j && j.need_confirm) {
+      if (!confirm('Perintah terdeteksi berisiko:\n\n' + cmd + '\n\nTetap jalankan?')) { toast('Dibatalkan'); return; }
+      r = await fetch('/api/shell', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ command: cmd, confirm: true }) });
+      j = await r.json().catch(() => ({}));
+    }
     if (!r.ok) throw new Error(j.error || ('HTTP ' + r.status));
     out = String(j.output || '');
     ok = !!j.ok;
@@ -577,7 +590,7 @@ async function expandContextForSend(text) {
     apiText = 'Hasil perintah shell `!' + sh.command + '`:\n```\n' + out + '\n```\n\n' + apiText;
   }
   const refs = [];
-  const re = /(^|\s)@([A-Za-z0-9_./-]+)/g;
+  const re = /(^|\s)@([^\s@]+)/g;
   let m;
   while ((m = re.exec(text)) && refs.length < 3) {
     const p = m[2];
@@ -621,7 +634,7 @@ function checkMention() {
   const el = els.input;
   const pos = el.selectionStart || 0;
   const before = el.value.slice(0, pos);
-  const m = before.match(/(^|\s)@([A-Za-z0-9_./-]*)$/);
+  const m = before.match(/(^|\s)@([^\s@]*)$/);
   if (!m) { hideMention(); return; }
   const q = m[2];
   const start = pos - q.length - 1;
@@ -649,7 +662,12 @@ function pickMention(p) {
 }
 
 /* ---------- /goal: objektif berjalan otomatis ---------- */
-const GOAL_DONE_RE = /GOAL\s*SELESAI/i;
+function goalDone(text) {
+  const lines = String(text || '').split('\n')
+    .map((x) => x.trim().replace(/^[>\-*_`\s]+|[`*_]+$/g, '').trim())
+    .filter(Boolean);
+  return lines.slice(-4).some((l) => /^goal\s*selesai[.!]?$/i.test(l));
+}
 function renderGoalPill() {
   if (!els.goalPill) return;
   if (!state.goal) { els.goalPill.classList.add('hidden'); return; }
@@ -680,7 +698,7 @@ function maybeContinueGoal(ctx) {
   if (!state.goal) return;
   const txt = (ctx && ctx.bubble ? ctx.bubble.innerText : '') || '';
   const failed = ctx && ctx.bubble && ctx.bubble.querySelector('.err-note');
-  if (GOAL_DONE_RE.test(txt)) { toast('Goal selesai'); stopGoal(true); return; }
+  if (goalDone(txt)) { toast('Goal selesai'); stopGoal(true); return; }
   if (failed) { stopGoal(true); return; }
   if (state.goal.turns >= 12) { toast('Goal berhenti otomatis setelah 12 putaran'); stopGoal(true); return; }
   state.goal.turns += 1;
@@ -695,7 +713,13 @@ async function send(text) {
   if (!text) return;
   if (text.startsWith('!')) { await runShellShortcut(text); return; }
   if (text.startsWith('/') && await handleSlashCommand(text)) return;
-  if (state.busy) return;
+  if (state.busy) {
+    state.msgQueue = state.msgQueue || [];
+    if (state.msgQueue.length >= 20) { toast('Antrean penuh (20 pesan)'); return; }
+    state.msgQueue.push(text);
+    toast('Pesan masuk antrean (' + state.msgQueue.length + ') — dikirim setelah turn ini selesai');
+    return;
+  }
   // Minta izin notifikasi desktop sekali (butuh gesture user = pengiriman pesan).
   try {
     if (typeof Notification !== 'undefined' && Notification.permission === 'default') Notification.requestPermission().catch(() => {});
@@ -791,6 +815,10 @@ async function send(text) {
     loadSessions();
     if (state.rpTab === 'output') loadTerminals();
     maybeContinueGoal(ctx);
+    if (state.msgQueue && state.msgQueue.length && !state.goal) {
+      const next = state.msgQueue.shift();
+      setTimeout(() => { if (!state.busy && !state.goal) send(next); }, 200);
+    }
   }
 }
 
@@ -1910,6 +1938,7 @@ if (els.moreBtn) els.moreBtn.onclick = (e) => {
 /* ---------- new chat ---------- */
 $('#newChat').onclick = async () => {
   stopGoal(true);
+  state.msgQueue = [];
   if (state.busy) {
     toast('Menghentikan permintaan lalu membuka sesi baru…');
     await abortAndWaitIdle();
@@ -1959,6 +1988,10 @@ function renderSettingsPage() {
   els.pageTitle.textContent = 'Settings';
   els.pageSub.textContent = 'General · Extension management · Statistics';
   els.pageActions.innerHTML = '';
+  const quick = document.createElement('button');
+  quick.className = 'btn ghost sm'; quick.textContent = 'Pengaturan cepat';
+  quick.onclick = () => openSettings();
+  els.pageActions.appendChild(quick);
   const refresh = document.createElement('button');
   refresh.className = 'btn ghost sm'; refresh.textContent = 'Muat ulang';
   refresh.onclick = () => renderSettingsPage();
@@ -2042,14 +2075,13 @@ function renderSettingsPage() {
       const patch = {
         base_url: base.value.trim(),
         model: model.value.trim(),
-        full_access: chosen === 'full',
-        auto_approve: chosen !== 'ask',
       };
       if (key.value.trim()) patch.api_key = key.value.trim();
       const mtv = parseInt(mt.value, 10);
       if (Number.isFinite(mtv) && mtv >= 1 && mtv <= 1000) patch.max_turns = mtv;
       const clv = parseInt(cl.value, 10);
       if (Number.isFinite(clv) && clv >= 1000 && clv <= 10000000) patch.context_limit = clv;
+      if (!(await setPermissionMode(chosen === 'full' ? 'full' : chosen === 'approve' ? 'approve' : 'ask'))) return;
       if (!(await saveConfig(patch))) return toast('Gagal menyimpan pengaturan');
       try {
         await fetch('/api/plan-mode', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ enabled: !!planCb.checked }) });
@@ -2201,9 +2233,23 @@ function renderSettingsPage() {
 
   if (sec === 'subagent') {
     h('Subagents');
-    p('Subagent = agent khusus yang bisa dipanggil untuk tugas terpisah. Saat ini cfcode menjalankan satu agent utama; backend eksternal (Pi) bisa diaktifkan dari menu + di komposer.');
-    const actions = row();
-    actions.appendChild(btn('Buka halaman Plugins', 'ghost', () => openPage('plugins')));
+    p('Agent eksternal yang bisa dijalankan paralel sebagai subagent (fan-out) — pilih di menu + komposer saat mengirim pesan.');
+    const wrap = document.createElement('div'); wrap.className = 'settings-list';
+    wrap.textContent = 'Memuat subagent…';
+    fetch('/api/backends').then((r) => r.json()).then((j) => {
+      if (state.page !== 'settings' || (state.settingsSection || 'umum') !== 'subagent') return;
+      wrap.innerHTML = '';
+      const list = j.backends || [];
+      if (!list.length) { const n = document.createElement('p'); n.className = 'settings-note'; n.textContent = 'Belum ada backend subagent yang terdeteksi.'; wrap.appendChild(n); }
+      for (const b of list) {
+        const r = document.createElement('div'); r.className = 'settings-row';
+        const t = document.createElement('span'); t.className = 'settings-row-title'; t.textContent = b.label || b.name;
+        const sub = document.createElement('span'); sub.className = 'settings-row-sub';
+        sub.textContent = (b.note || '') + (b.available ? ' · tersedia' : (' · belum terpasang' + (b.install ? ' — ' + b.install : '')));
+        r.append(t, sub); wrap.appendChild(r);
+      }
+    }).catch(() => { wrap.textContent = 'Gagal memuat daftar subagent'; });
+    panel.appendChild(wrap);
     return;
   }
 

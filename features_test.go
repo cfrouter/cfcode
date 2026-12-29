@@ -283,3 +283,66 @@ func TestHandleShell(t *testing.T) {
 		t.Fatalf("command kosong harus 400, dapat %d", rec.Code)
 	}
 }
+
+func TestHandlePermissionModeClearsApproveAlways(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	s := newWebServer(defaultConfig(), []string{"127.0.0.1:8717"})
+	s.approveAlways = true
+	post := func(mode string) (int, string) {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, "/api/permission-mode", strings.NewReader(`{"mode":"`+mode+`"}`))
+		req.Header.Set("Content-Type", "application/json")
+		s.handlePermissionMode(rec, req)
+		return rec.Code, rec.Body.String()
+	}
+	if code, body := post("full"); code != 200 {
+		t.Fatalf("full: %d %s", code, body)
+	}
+	s.mu.Lock()
+	cfg := s.cfg
+	aa := s.approveAlways
+	s.mu.Unlock()
+	if !cfg.AutoApprove || !cfg.FullAccess {
+		t.Fatalf("mode full tidak diterapkan: %+v", cfg)
+	}
+	// mode ask harus mencabut approve_always sesi + auto_approve + full_access
+	if code, body := post("ask"); code != 200 {
+		t.Fatalf("ask: %d %s", code, body)
+	}
+	s.mu.Lock()
+	cfg = s.cfg
+	aa = s.approveAlways
+	s.mu.Unlock()
+	if cfg.AutoApprove || cfg.FullAccess || aa {
+		t.Fatalf("mode ask tidak bersih: auto=%v full=%v approveAlways=%v", cfg.AutoApprove, cfg.FullAccess, aa)
+	}
+	if code, _ := post("bogus"); code != 400 {
+		t.Fatalf("mode tidak valid harus 400, dapat %d", code)
+	}
+	rec := httptest.NewRecorder()
+	s.handlePermissionMode(rec, httptest.NewRequest(http.MethodGet, "/api/permission-mode", nil))
+	if rec.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("GET harus 405, dapat %d", rec.Code)
+	}
+}
+
+func TestDangerousShellCommandAndConfirmGate(t *testing.T) {
+	for _, c := range []string{"rm -rf /tmp/x", "sudo ls", "dd if=/dev/zero of=x", "mkfs.ext4 /dev/sda", "shutdown -h now"} {
+		if !dangerousShellCommand(c) {
+			t.Fatalf("seharusnya terdeteksi berisiko: %s", c)
+		}
+	}
+	for _, c := range []string{"ls -la", "echo rm", "git status", "npm test"} {
+		if dangerousShellCommand(c) {
+			t.Fatalf("tidak boleh dianggap berisiko: %s", c)
+		}
+	}
+	s := newWebServer(defaultConfig(), []string{"127.0.0.1:8717"})
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/api/shell", strings.NewReader(`{"command":"rm -rf /tmp/tidak-ada-xyz"}`))
+	req.Header.Set("Content-Type", "application/json")
+	s.handleShell(rec, req)
+	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "need_confirm") {
+		t.Fatalf("perintah berbahaya tanpa confirm harus 400 need_confirm: %d %s", rec.Code, rec.Body.String())
+	}
+}
