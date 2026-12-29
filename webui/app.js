@@ -436,6 +436,7 @@ async function handleSlashCommand(raw) {
         '/simpan <nama> <isi> — simpan prompt', '/model <id> — ganti model',
         '/init — buat AGENTS.md untuk proyek ini', '/status — status sesi & mode',
         '/goal <objektif> — agent bekerja otomatis sampai selesai (/goal off = stop)',
+        '/hotkeys — daftar pintasan keyboard',
         '!perintah — jalankan shell, output dilampirkan ke pesan berikutnya',
         '@nama-file — referensi file proyek (ada saran otomatis)', '/help — daftar ini'];
       if (state.pluginCommands.length) list.push('Plugin: ' + state.pluginCommands.map((n) => '/' + n).join(' · '));
@@ -508,6 +509,18 @@ async function handleSlashCommand(raw) {
       addSlashNote('Goal: ' + arg);
       startGoal(arg);
       send('[GOAL] ' + arg + '\n\nKerjakan goal ini sampai tuntas langkah demi langkah. Jika goal sudah selesai, tulis GOAL SELESAI di akhir jawaban.');
+      return true;
+    }
+    case 'hotkeys': {
+      addSlashNote([
+        'Enter — kirim pesan',
+        'Shift+Enter — baris baru',
+        'Shift+Tab — putar mode izin (Ask / Approve for Me / Full Access)',
+        'Ctrl+K — sesi baru',
+        '@file — referensi file (saran otomatis)',
+        '!perintah — jalankan shell lalu lampirkan output',
+        '/ — perintah bawaan (/help untuk daftar)',
+      ].join('\n'));
       return true;
     }
     case 'simpan': case 'save': {
@@ -593,8 +606,8 @@ async function expandContextForSend(text) {
   const re = /(^|\s)@([^\s@]+)/g;
   let m;
   while ((m = re.exec(text)) && refs.length < 3) {
-    const p = m[2];
-    if (!refs.includes(p)) refs.push(p);
+    const p = m[2].replace(/[.,;:)\]]+$/, '');
+    if (p && !refs.includes(p)) refs.push(p);
   }
   let prefix = '';
   for (const p of refs) {
@@ -636,8 +649,8 @@ function checkMention() {
   const before = el.value.slice(0, pos);
   const m = before.match(/(^|\s)@([^\s@]*)$/);
   if (!m) { hideMention(); return; }
-  const q = m[2];
-  const start = pos - q.length - 1;
+  const q = m[2].replace(/[.,;:)\]]+$/, '');
+  const start = pos - (m[2].length) - 1;
   clearTimeout(mentionTimer);
   mentionTimer = setTimeout(async () => {
     try {
@@ -1939,6 +1952,12 @@ if (els.moreBtn) els.moreBtn.onclick = (e) => {
 $('#newChat').onclick = async () => {
   stopGoal(true);
   state.msgQueue = [];
+  if (state.planMode) {
+    try {
+      await fetch('/api/plan-mode', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ enabled: false }) });
+      state.planMode = false;
+    } catch (_) {}
+  }
   if (state.busy) {
     toast('Menghentikan permintaan lalu membuka sesi baru…');
     await abortAndWaitIdle();
@@ -2099,7 +2118,18 @@ function renderSettingsPage() {
     p('Model default: ' + ((state.config && state.config.model) || '-'));
     if (!state.models.length) {
       p('Memuat daftar model…');
-      loadModels(true).then(() => { if (state.page === 'settings' && (state.settingsSection || 'umum') === 'model') renderSettingsPage(); }).catch(() => {});
+      loadModels(true).then(() => {
+        if (state.page === 'settings' && (state.settingsSection || 'umum') === 'model') renderSettingsPage();
+      }).catch((e) => {
+        const n = document.createElement('p');
+        n.className = 'settings-note';
+        n.textContent = 'Gagal memuat daftar model: ' + ((e && e.message) || e);
+        panel.appendChild(n);
+      });
+      return;
+    }
+    if (state.modelsError) {
+      p('Gagal memuat daftar model: ' + state.modelsError);
       return;
     }
     const wrap = document.createElement('div'); wrap.className = 'settings-list';

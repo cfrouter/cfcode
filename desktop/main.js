@@ -364,7 +364,7 @@ function setupUpdater() {
 }
 
 // cfcode desktop — Electron shell untuk cfcode (server lokal Go + Web UI).
-const { app, BrowserWindow, Menu, Tray, nativeImage, dialog, shell, session, nativeTheme, ipcMain, screen, clipboard } = require("electron");
+const { app, BrowserWindow, Menu, Tray, nativeImage, dialog, shell, session, nativeTheme, ipcMain, screen, clipboard, crashReporter } = require("electron");
 const { autoUpdater } = require("electron-updater");
 const { resolveWindowBounds } = require("./window-bounds");
 const { setLinuxAutostart } = require("./autostart");
@@ -376,6 +376,11 @@ const net = require("net");
 const http = require("http");
 const https = require("https");
 const { pipeline } = require("stream/promises");
+
+// Crash reporter lokal (tanpa upload): dump disimpan di userData/Crashpad.
+try {
+  crashReporter.start({ uploadToServer: false, compress: false });
+} catch (_) {}
 
 // Multi-sesi: maksimal 2 jendela, masing-masing dengan server cfcode sendiri
 // (state percakapan terpisah). Jendela pertama memakai port tersimpan; jendela

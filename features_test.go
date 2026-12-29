@@ -9,6 +9,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 )
 
 func withWorkspace(t *testing.T) string {
@@ -344,5 +345,32 @@ func TestDangerousShellCommandAndConfirmGate(t *testing.T) {
 	s.handleShell(rec, req)
 	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "need_confirm") {
 		t.Fatalf("perintah berbahaya tanpa confirm harus 400 need_confirm: %d %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestResolveResumeFlagContinue(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	dir, err := sessionDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	oldP := filepath.Join(dir, "session-20260101-000000-aaaaaa.json")
+	newP := filepath.Join(dir, "session-20260102-000000-bbbbbb.json")
+	for _, p := range []string{oldP, newP} {
+		if err := os.WriteFile(p, []byte(`{"messages":[]}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	oldT := time.Now().Add(-2 * time.Hour)
+	_ = os.Chtimes(oldP, oldT, oldT)
+	got, err := resolveResumeFlag("c")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != filepath.Base(newP) {
+		t.Fatalf("-c harus memilih sesi terbaru, dapat %q", got)
 	}
 }

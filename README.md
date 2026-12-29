@@ -116,6 +116,7 @@ cfcode models [filter]             # daftar model
 | `cfcode doctor [--json]` | periksa kesehatan config, workspace, sesi, plugin, backend (exit 1 bila ada `gagal`) |
 | `cfcode -m <model>` `--base <url>` | override per sesi |
 | `cfcode --resume <nama\|prefix>` | lanjutkan sesi tersimpan di REPL |
+| `cfcode -c` / `cfcode -r` | lanjutkan sesi terakhir / pilih sesi dari daftar |
 
 Perintah REPL: `/help`, `/new`, `/model [id]`, `/models [filter]`, `/approve [on|off]`, `/compact`, `/context`, `/session`, `/exit`.
 

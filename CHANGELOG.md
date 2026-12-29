@@ -4,6 +4,17 @@ Format mengikuti [Keep a Changelog](https://keepachangelog.com/id/1.1.0/).
 
 ## [v0.2.3] — 2026-12-28
 
+### Audit lanjutan v0.2.3
+- `@file` mention: tanda baca di ujung (`@a.txt,` / `@a.txt.`) tidak lagi menggagalkan lookup/ekspansi.
+- Cache `/api/files/index` juga berlaku untuk workspace kosong.
+- Output `!perintah` dipotong di batas rune UTF-8 yang valid.
+- Mode rencana otomatis mati saat sesi baru (`/new`) — session boundary seperti Step-Code.
+- Tab Models: pesan error jelas bila daftar model gagal dimuat.
+- Perintah `/hotkeys` (daftar pintasan keyboard) + tercantum di `/help`.
+- CLI: `cfcode -c` (lanjutkan sesi terakhir) dan `cfcode -r` (pilih sesi dari daftar) — setara Step-Code.
+- Electron: `crashReporter.start({ uploadToServer: false })` — dump crash tersimpan lokal di userData/Crashpad.
+
+
 ### Perbaikan audit v0.2.3
 - `POST /api/permission-mode` (`ask|approve|full`) — set mode izin sekaligus mencabut `approve_always` sesi; pill & Settings memakai ini (mode Ask kini benar-benar meminta konfirmasi).
 - `/goal` dan `/init` ditolak dengan pesan jelas saat masih ada turn berjalan (tidak lagi memasang pill goal tanpa turn).

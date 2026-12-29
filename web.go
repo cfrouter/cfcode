@@ -581,7 +581,11 @@ func (s *webServer) handleShell(w http.ResponseWriter, r *http.Request) {
 	out := toolRunCommandCtx(r.Context(), map[string]any{"command": cmd, "timeout_s": 60})
 	const maxShow = 128 << 10
 	if len(out) > maxShow {
-		out = out[:maxShow] + "\n… (output dipotong)"
+		cut := maxShow
+		for cut > 0 && !utf8.RuneStart(out[cut]) {
+			cut--
+		}
+		out = out[:cut] + "\n… (output dipotong)"
 	}
 	writeJSON(w, 200, map[string]any{"ok": !strings.HasPrefix(out, "error:"), "command": cmd, "output": out})
 }
@@ -652,7 +656,7 @@ func (s *webServer) handleFileIndex(w http.ResponseWriter, r *http.Request) {
 	root := workspaceRoot()
 	now := time.Now()
 	s.fileIdxMu.Lock()
-	if s.fileIdxRoot == root && now.Sub(s.fileIdxAt) < 5*time.Second && len(s.fileIdxFiles) > 0 {
+	if s.fileIdxRoot == root && !s.fileIdxAt.IsZero() && now.Sub(s.fileIdxAt) < 5*time.Second {
 		cached := append([]string(nil), s.fileIdxFiles...)
 		s.fileIdxMu.Unlock()
 		writeJSON(w, 200, map[string]any{"files": filterFileIndex(cached, q)})

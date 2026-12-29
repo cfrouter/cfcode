@@ -36,7 +36,7 @@ Flag:
   -m, --model <id>    pakai model lain untuk sesi ini
       --base <url>    pakai base URL lain untuk sesi ini
       --port <p>      port Web UI (default 8717, loopback saja)
-      --resume <nama> lanjutkan sesi tersimpan di ~/.cfcode/sessions (REPL)
+      --resume <nama> lanjutkan sesi tersimpan di ~/.cfcode/sessions (REPL)\n      -c                       lanjutkan sesi terakhir\n      -r                       pilih sesi dari daftar lalu lanjutkan
 
 Env:
   CFROUTER_API_KEY, CFROUTER_BASE_URL, CFCODE_MODEL, CFCODE_AUTO_APPROVE=1,
@@ -59,6 +59,8 @@ func main() {
 		base   string
 		addr   string
 		resume string
+		cont   bool
+		pick   bool
 	}{addr: "127.0.0.1:8717"}
 
 	var rest []string
@@ -92,6 +94,10 @@ func main() {
 			flags.yes = true
 		case a == "--full":
 			flags.full = true
+		case a == "-c" || a == "--continue":
+			flags.cont = true
+		case a == "-r" || a == "--resume-pick":
+			flags.pick = true
 		case a == "--resume":
 			v, err := needValue(a)
 			if err != nil {
@@ -386,9 +392,71 @@ func main() {
 		}
 		return
 	}
+	if flags.cont || flags.pick {
+		mode := "c"
+		if flags.pick {
+			mode = "r"
+		}
+		name, rerr := resolveResumeFlag(mode)
+		if rerr != nil {
+			fatal(rerr.Error())
+		}
+		flags.resume = name
+	}
 	if err := runREPL(cfg, flags.resume); err != nil {
 		fatal(err.Error())
 	}
+}
+
+// resolveResumeFlag: -c = lanjutkan sesi tersimpan terbaru, -r = pilih dari daftar.
+func resolveResumeFlag(mode string) (string, error) {
+	dir, err := sessionDir()
+	if err != nil {
+		return "", err
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return "", err
+	}
+	type item struct {
+		name string
+		mod  time.Time
+	}
+	var list []item
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasPrefix(e.Name(), "session-") || !strings.HasSuffix(e.Name(), ".json") {
+			continue
+		}
+		if fi, ierr := e.Info(); ierr == nil {
+			list = append(list, item{e.Name(), fi.ModTime()})
+		}
+	}
+	sort.Slice(list, func(i, j int) bool { return list[i].mod.After(list[j].mod) })
+	if len(list) == 0 {
+		return "", fmt.Errorf("belum ada sesi tersimpan")
+	}
+	if mode == "c" {
+		return list[0].name, nil
+	}
+	n := len(list)
+	if n > 10 {
+		n = 10
+	}
+	fmt.Println("Sesi terakhir:")
+	for i := 0; i < n; i++ {
+		fmt.Printf("  %2d) %s  (%s)\n", i+1, list[i].name, list[i].mod.Format("02 Jan 15:04"))
+	}
+	fmt.Print("Pilih nomor sesi (kosong = batal): ")
+	line, _ := bufio.NewReader(os.Stdin).ReadString('\n')
+	line = strings.TrimSpace(line)
+	if line == "" {
+		return "", nil
+	}
+	idx, aerr := strconv.Atoi(line)
+	if aerr != nil || idx < 1 || idx > n {
+		return "", fmt.Errorf("pilihan tidak valid")
+	}
+	return list[idx-1].name, nil
 }
 
 func runSetup(_ Config) error {
