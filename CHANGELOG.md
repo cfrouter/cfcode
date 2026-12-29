@@ -4,6 +4,16 @@ Format mengikuti [Keep a Changelog](https://keepachangelog.com/id/1.1.0/).
 
 ## [v0.2.3] — 2026-12-28
 
+### Perbaikan audit v0.2.3
+- `POST /api/permission-mode` (`ask|approve|full`) — set mode izin sekaligus mencabut `approve_always` sesi; pill & Settings memakai ini (mode Ask kini benar-benar meminta konfirmasi).
+- `/goal` dan `/init` ditolak dengan pesan jelas saat masih ada turn berjalan (tidak lagi memasang pill goal tanpa turn).
+- Deteksi selesai goal hanya dari baris terakhir yang persis `GOAL SELESAI` (tidak lagi cocok dari kutipan kalimat).
+- `!perintah` berisiko (`rm -rf`, `sudo`, `dd`, `mkfs`, `shutdown`, …) wajib konfirmasi (`need_confirm` → dialog); `/api/shell` menolak 400 tanpa `confirm:true`.
+- `/api/files/index` di-cache 5 detik per workspace (tidak walk ulang tiap ketikan); mention `@` menerima karakter path lebih luas.
+- **Antrean pesan**: mengirim saat turn berjalan kini masuk antrean (maks 20) dan otomatis dikirim setelah turn selesai.
+- Settings: tombol "Pengaturan cepat" membuka modal lama (API key dsb); tab Subagents menampilkan backend dari `/api/backends` (status tersedia/belum + cara pasang).
+
+
 ### Pengaturan gaya Step-Code
 - Halaman **Pengaturan** baru dengan tab: Umum, Model, Tampilan, Chat diarsipkan, Migrasi data, Plugin, Konektor, Skills, Subagent, Server, Statistik pemakaian, Paket & kuota.
 - Label mode izin mengikuti Step-Code: **Ask / Approve for Me / Full Access** (Shift+Tab atau pill di dock).
